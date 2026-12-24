@@ -254,6 +254,24 @@ class QwenP0Tests(unittest.IsolatedAsyncioTestCase):
         ctl._cancel_speech_grace()
         await asyncio.sleep(0)
 
+    async def test_open_url_is_not_reopened_in_same_task(self) -> None:
+        ctl = FakeController()
+        ctl._note_user_turn("打开我的 GitHub 主页", "text")
+        with patch.object(qr, "_browser_active_title", lambda: "GitHub"):
+            first = await ctl._execute_tool("computer_open_url", {"url": "https://github.com/"})
+            second = await ctl._execute_tool("computer_open_url", {"url": "https://github.com"})
+        self.assertTrue(first.startswith("ok:"), first)
+        self.assertTrue(second.startswith("error:"), second)
+        self.assertIn("已经打开过", second)
+        self.assertEqual(len(ctl.actions), 1)
+        self.assertEqual(ctl.actions[0].verb, "open_url")
+
+        ctl._note_user_turn("再打开一次 GitHub", "text")
+        with patch.object(qr, "_browser_active_title", lambda: "GitHub"):
+            third = await ctl._execute_tool("computer_open_url", {"url": "https://www.github.com"})
+        self.assertTrue(third.startswith("ok:"), third)
+        self.assertEqual(len(ctl.actions), 2)
+
     async def test_voice_command_creates_response_after_vad(self) -> None:
         ctl = FakeController()
         ctl.fresh = _frame(seq=5)

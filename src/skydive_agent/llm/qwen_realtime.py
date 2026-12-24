@@ -37,6 +37,28 @@ QS_MAX_IMAGE_BYTES = 170_000  # keep base64 payload comfortably under the 256 KB
 QS_MAX_ZOOM_PER_TASK = 3
 QS_MIN_ZOOM_SPAN = 40
 
+
+def _normalize_url_key(raw: str) -> str:
+    """Stable key for per-task open_url deduplication (scheme/host case, trailing slash)."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    try:
+        parsed = urlparse(text)
+    except Exception:  # noqa: BLE001
+        return text
+    scheme = (parsed.scheme or "https").lower()
+    netloc = (parsed.netloc or "").lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    path = parsed.path or "/"
+    if path != "/":
+        path = path.rstrip("/")
+    return urlunparse((scheme, netloc, path, "", parsed.query, ""))
+
+
 _QWEN_DIALECTS = {
     "qwen_realtime",
     "qwen-realtime",
@@ -135,6 +157,10 @@ def build_qwen_system_prompt() -> str:
         "active_window_title 是浏览器当前页面标题：如果显示 Page not found、404、找不到或页面与目标不符，"
         "说明地址或操作有误，要根据窗口标题或搜索重新找到正确地址再试，不能当作成功。用户说“我的 GitHub/"
         "个人主页/博客”但你不知道准确用户名或地址时，不要凭空猜用户名，先用浏览器搜索或查看已登录页面找到正确地址。\n\n"
+        "11b. 需要找自己的 GitHub 用户名时，先打开 https://github.com/settings/profile 读取页面上的用户名，"
+        "再访问 https://github.com/<用户名>；如果它跳转到登录页，就如实告诉用户需要登录，不要反复打开 "
+        "https://github.com/login 或 github.com 首页。同一个 URL 在一个任务里只允许调用一次 "
+        "computer_open_url；重复打开会新增冗余标签页，系统会直接拒绝第二次调用。\n"
         "12. 小字、图标或小按钮看不清、点不准时，先用 computer_zoom(x, y, width, height) 放大那一小块："
         "矩形坐标相对你当前看到的截图（0..1000），放大后会给你一张高分辨率局部图；"
         "之后的点击、拖拽、滚动坐标都相对这张放大图（仍是 0..1000），系统会自动换算回真实屏幕。"
@@ -281,7 +307,10 @@ QWEN_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "computer_open_url",
-            "description": "用默认浏览器打开一个网址。",
+            "description": (
+                "用默认浏览器打开一个网址。每个任务里同一个 URL 只调用一次；"
+                "重复调用不会新开标签页，并会返回错误。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string", "description": "完整 URL 或域名"}},
@@ -710,6 +739,7 @@ class QwenRealtimeController:
         self._readonly_request = False
         self._ambiguous_voice = False
         self._tool_call_counts: dict[str, int] = {}
+        self._opened_urls: set[str] = set()
         self._tool_locked = False
         self._zoom_base_frame: ScreenFrame | None = None
         self._zoom_rect_px: tuple[int, int, int, int] | None = None
@@ -757,6 +787,7 @@ class QwenRealtimeController:
         self._assistant_text = []
         self._final_transcript = ""
         self._tool_call_counts = {}
+        self._opened_urls = set()
         self._tool_locked = False
         self._clear_zoom()
         self._zoom_count = 0
@@ -1052,6 +1083,7 @@ class QwenRealtimeController:
         self._last_user_text = cleaned
         self._last_user_source = source
         self._tool_call_counts = {}
+        self._opened_urls = set()
         self._tool_locked = False
         self._clear_zoom()
         self._zoom_count = 0
@@ -1345,6 +1377,16 @@ class QwenRealtimeController:
             before_frame = action_frame if action_frame is not None else frame
             before_ws = await asyncio.to_thread(_window_snapshot)
             mapped = self._convert_cmd(cmd, action_frame, self._get_coord_space())
+            url_key = ""
+            if cmd.verb == "open_url":
+                url_key = _normalize_url_key(str(cmd.args.get("text") or ""))
+                if url_key and url_key in self._opened_urls:
+                    self._last_action_change = None
+                    return (
+                        f"error: 本轮任务已经打开过 {url_key}，不会重复新开标签页。"
+                        "请直接查看当前截图或用 computer_list_windows 检查窗口；"
+                        "如果页面不对，改用其他方式（如点击页面链接）或如实告诉用户。"
+                    )
             res = await self._execute_action(mapped, action_frame)
             if not res.ok:
                 self._last_action_change = False
@@ -1353,6 +1395,8 @@ class QwenRealtimeController:
             result = f"ok: {cmd.verb} {json.dumps(cmd.args, ensure_ascii=False)}"
             self._clear_zoom()
             if cmd.verb == "open_url":
+                if url_key:
+                    self._opened_urls.add(url_key)
                 title = ""
                 for _ in range(10):
                     await asyncio.sleep(0.3)
