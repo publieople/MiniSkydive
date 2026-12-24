@@ -214,6 +214,57 @@ def coords_to_linux_screen(
     )
 
 
+_YDOTOOL_KEYCODES: dict[str, int] = {
+    "ctrl": 29, "alt": 56, "shift": 42, "super": 125,
+    "Return": 28, "Escape": 1, "Tab": 15, "space": 57, "BackSpace": 14,
+    "Delete": 111, "Insert": 110, "Home": 102, "End": 107,
+    "Prior": 104, "Next": 109, "Up": 103, "Down": 108, "Left": 105, "Right": 106,
+    "Caps_Lock": 58,
+    "-": 12, "=": 13, "+": 13, "[": 26, "]": 27, ";": 39, "'": 40,
+    ",": 51, ".": 52, "/": 53, "\\": 43, "`": 41,
+    **{ch: code for ch, code in zip("1234567890", (2, 3, 4, 5, 6, 7, 8, 9, 10, 11))},
+    **{ch: code for ch, code in zip("qwertyuiop", (16, 17, 18, 19, 20, 21, 22, 23, 24, 25))},
+    **{ch: code for ch, code in zip("asdfghjkl", (30, 31, 32, 33, 34, 35, 36, 37, 38))},
+    **{ch: code for ch, code in zip("zxcvbnm", (44, 45, 46, 47, 48, 49, 50))},
+}
+_YDOTOOL_KEY_ALIASES = {"esc": "Escape", "return": "Return", "enter": "Return",
+    "tab": "Tab", "backspace": "BackSpace", "delete": "Delete", "del": "Delete",
+    "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "arrowup": "Up", "arrowdown": "Down", "arrowleft": "Left", "arrowright": "Right",
+    "minus": "-", "equal": "=", "plus": "+", "bracketleft": "[", "bracketright": "]",
+    "semicolon": ";", "apostrophe": "'", "comma": ",", "period": ".", "slash": "/",
+    "backslash": "\\", "grave": "`", "control": "ctrl", "cmd": "ctrl",
+    "command": "ctrl", "meta": "super", "win": "super", "opt": "alt", "option": "alt"}
+
+
+def _ydotool_key_codes(norm: list[str]) -> list[str] | None:
+    """Build ydotool `key` arguments (`code:1` down / `code:0` up) or None if unsupported."""
+    if not norm:
+        return None
+    mods: list[int] = []
+    main: int | None = None
+    for raw in norm:
+        key = _YDOTOOL_KEY_ALIASES.get(raw.lower(), raw)
+        if key in ("ctrl", "alt", "shift", "super"):
+            if main is not None:
+                return None
+            mods.append(_YDOTOOL_KEYCODES[key])
+            continue
+        if main is not None:
+            return None
+        code = _YDOTOOL_KEYCODES.get(key)
+        if code is None and len(key) == 1:
+            code = _YDOTOOL_KEYCODES.get(key.lower())
+        if code is None:
+            return None
+        main = code
+    if main is None:
+        return None
+    out = [f"{m}:1" for m in mods] + [f"{main}:1", f"{main}:0"] + [f"{m}:0" for m in reversed(mods)]
+    return out
+
+
 def normalize_linux_keys(keys: list[str]) -> list[str]:
     out: list[str] = []
     for raw in keys:
@@ -580,6 +631,55 @@ class LinuxExecutor:
             return name in ("xdotool", "xdg-open", "xclip")
         return bool(shutil.which(name))
 
+    def _niri_input_helper(self) -> str | None:
+        if self._runner is not None or detect_linux_session_type() != "wayland":
+            return None
+        desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        if not (os.environ.get("NIRI_SOCKET") or "niri" in desktop):
+            return None
+        candidates = []
+        override = os.environ.get("SKYDIVE_NIRI_INPUT")
+        if override:
+            candidates.append(override)
+        candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "linux", "skydive-niri-input"))
+        for path in candidates:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        return None
+
+    def _pointer_batch_via_niri(self, helper: str, ops: list[tuple[str, int, int]]) -> None:
+        ox, oy, sw, sh = self._bounds_provider()
+        lines: list[str] = []
+        for kind, a, b in ops:
+            if kind in ("move", "move_fast"):
+                lines.append(f"move {a - ox} {b - oy}")
+            elif kind == "click":
+                cnt = max(1, int(b))
+                if a in (4, 5, 6, 7):
+                    if a == 4:
+                        lines.append(f"scroll 0 {-cnt}")
+                    elif a == 5:
+                        lines.append(f"scroll 0 {cnt}")
+                    elif a == 6:
+                        lines.append(f"scroll {-cnt} 0")
+                    else:
+                        lines.append(f"scroll {cnt} 0")
+                else:
+                    lines.append(f"click {a} {cnt}")
+            elif kind == "down":
+                lines.append(f"down {a}")
+            elif kind == "up":
+                lines.append(f"up {a}")
+        res = self._run_cmd(
+            [helper, "batch", str(max(1, int(sw))), str(max(1, int(sh)))],
+            stdin_bytes=("\n".join(lines) + "\n").encode("utf-8"),
+            timeout=10,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"niri virtual pointer failed: {res.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+
     def _map_xy(self, x: float, y: float, frame: ScreenFrame | None) -> tuple[int, int]:
         return coords_to_linux_screen(
             x,
@@ -617,6 +717,11 @@ class LinuxExecutor:
             res = self._run_cmd(args)
             if res.returncode != 0:
                 raise RuntimeError(f"xdotool failed: {res.stderr.decode('utf-8', errors='replace').strip()}")
+            return
+
+        niri_helper = self._niri_input_helper()
+        if niri_helper:
+            self._pointer_batch_via_niri(niri_helper, ops)
             return
 
         if self._has_tool("ydotool"):
@@ -660,10 +765,24 @@ class LinuxExecutor:
         is_wayland = detect_linux_session_type() == "wayland"
         has_non_ascii = any(ord(ch) > 127 for ch in text)
 
-        if is_wayland and self._has_tool("wtype"):
-            res = self._run_cmd(["wtype", "--", text])
-            if res.returncode == 0:
-                return
+        if is_wayland:
+            # niri/Wayland: wtype often maps keys through a mismatched XKB layout
+            # (e.g. "HELLO" -> "1223"), so prefer clipboard paste via ydotool.
+            if self._has_tool("wl-copy") and self._has_tool("ydotool"):
+                c_res = self._run_cmd(["wl-copy"], stdin_bytes=text.encode("utf-8"))
+                if c_res.returncode == 0:
+                    time.sleep(0.15)
+                    p_res = self._run_cmd(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"])
+                    if p_res.returncode == 0:
+                        return
+            if self._has_tool("ydotool") and not has_non_ascii:
+                res = self._run_cmd(["ydotool", "type", "--", text])
+                if res.returncode == 0:
+                    return
+            if self._has_tool("wtype"):
+                res = self._run_cmd(["wtype", "--", text])
+                if res.returncode == 0:
+                    return
 
         if not is_wayland and self._has_tool("xdotool"):
             # For CJK / Unicode text, clipboard paste via xclip/xsel is both faster and avoids X11 keymap drop
@@ -714,6 +833,12 @@ class LinuxExecutor:
             if res.returncode != 0:
                 raise RuntimeError(f"xdotool key {combo} failed: {res.stderr.decode('utf-8', errors='replace').strip()}")
             return
+        if is_wayland and self._has_tool("ydotool"):
+            codes = _ydotool_key_codes(norm)
+            if codes:
+                res = self._run_cmd(["ydotool", "key", *codes])
+                if res.returncode == 0:
+                    return
         if is_wayland and self._has_tool("wtype"):
             w_args = ["wtype"]
             mods = [k for k in norm[:-1] if k in ("ctrl", "alt", "shift", "super")]

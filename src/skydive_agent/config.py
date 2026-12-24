@@ -52,9 +52,10 @@ class ServerConfig:
 
 @dataclass
 class LLMConfig:
-    dialect: str = "deepseek"  # OpenAI-compatible wire dialect ("deepseek" | "qwen4")
+    dialect: str = "qwen_realtime"  # "qwen_realtime" | "openai_realtime" | "gemini_live" | HTTP VLM ("deepseek" | "qwen4")
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "your-vision-model"
+    voice: str = ""  # Optional Qwen Realtime voice override (empty = server default)
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
@@ -76,6 +77,7 @@ class LLMConfig:
                 return cleaned
         for env_name in (
             self.api_key_env,
+            "DASHSCOPE_API_KEY",
             "SKYDIVE_LLM_API_KEY",
             "SKYDIVE_API_TOKEN",
             "SKYDIVE_DS_LLM_API_KEY",
@@ -256,8 +258,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_MODEL") or os.environ.get("SKYDIVE_DS_LLM_MODEL")):
         cfg.llm.model = v
+    if v := (os.environ.get("SKYDIVE_LLM_VOICE") or os.environ.get("QWEN_VOICE")):
+        cfg.llm.voice = v
     if v := (
-        os.environ.get("SKYDIVE_LLM_API_KEY")
+        os.environ.get("DASHSCOPE_API_KEY")
+        or os.environ.get("SKYDIVE_LLM_API_KEY")
         or os.environ.get("SKYDIVE_API_TOKEN")
         or os.environ.get("SKYDIVE_DS_LLM_API_KEY")
         or os.environ.get("OPENAI_API_KEY")

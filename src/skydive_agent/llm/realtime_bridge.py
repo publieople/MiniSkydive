@@ -1,7 +1,10 @@
-"""Full-Duplex Realtime WebSocket Bridge for OpenAI Realtime API & Google Gemini Live API.
+"""Full-Duplex Realtime WebSocket Bridge for Qwen Omni Realtime, OpenAI Realtime & Google Gemini Live.
 
 Runs completely side-by-side with the default `SkyDiveRuntime` HTTP Dual-Mode VLM engine
 (zero modification to `runtime.py`, `memory.py`, or `reflector.py`):
+  - `qwen_realtime`: DashScope Qwen Omni Realtime WebSocket (`input_audio_buffer.append` 16kHz PCM16,
+    `input_image_buffer.append` live JPEG frames, tool calling, `response.audio.delta` PCM24 playback
+    through the `QwenRealtimeController` in `qwen_realtime.py`)
   - `openai_realtime`: OpenAI `/v1/realtime` WebSocket (`input_audio_buffer.append` 24kHz PCM16,
     `conversation.item.create` live screen frames & text, `response.text.delta` / `audio_transcript.delta`)
   - `gemini_live`: Google `BidiGenerateContent` WebSocket (`realtimeInput` 16kHz PCM16 + live JPEG video frames,
@@ -25,14 +28,21 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from ..actions.parser import match_instant_clear, parse_action_line
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .qwen_realtime import (
+    QwenRealtimeController,
+    build_qwen_endpoint,
+    is_qwen_realtime,
+)
 
 
 def resolve_realtime_provider(cfg: LLMConfig) -> str | None:
-    """Return `'openai_realtime'`, `'gemini_live'`, or `None` (standard HTTP VLM mode)."""
+    """Return `'qwen_realtime'`, `'openai_realtime'`, `'gemini_live'`, or `None` (HTTP VLM mode)."""
     dialect = (cfg.dialect or "").strip().lower()
     model = (cfg.model or "").strip().lower()
     url = (cfg.base_url or "").strip().lower()
 
+    if is_qwen_realtime(cfg):
+        return "qwen_realtime"
     if dialect in ("gemini_live", "gemini-live"):
         return "gemini_live"
     if dialect in ("openai_realtime", "openai-realtime", "realtime"):
@@ -91,7 +101,9 @@ _STALE_DEFAULT_URLS = {
 
 
 def build_realtime_endpoint(cfg: LLMConfig, provider: str) -> tuple[str, dict[str, str]]:
-    """Construct `(ws_url, headers)` for OpenAI Realtime or Google Gemini Live."""
+    """Construct `(ws_url, headers)` for Qwen Omni Realtime, OpenAI Realtime or Google Gemini Live."""
+    if provider == "qwen_realtime":
+        return build_qwen_endpoint(cfg)
     raw_url = sanitize_ascii_field(cfg.base_url).rstrip("/")
     model = sanitize_ascii_field(cfg.model)
     if model in ("", "your-vision-model"):
@@ -262,6 +274,7 @@ class RealtimeSessionBridge:
 
         self._resume_handle: str | None = None
         self._conn_sig: tuple[str, str, str, str] | None = None
+        self._qwen: QwenRealtimeController | None = None
         self._openai_supports_image: bool = True
         self._last_openai_goal: str = ""
         self._last_video_sent_at: float = 0.0
@@ -284,6 +297,29 @@ class RealtimeSessionBridge:
 
     def active_provider(self) -> str | None:
         return resolve_realtime_provider(self._get_cfg())
+
+    def _ensure_qwen(self) -> QwenRealtimeController:
+        if self._qwen is None:
+            self._qwen = QwenRealtimeController(
+                cfg_getter=self._get_cfg,
+                coord_space_getter=self._get_coord_space,
+                max_steps_getter=self._get_max_steps,
+                latest_frame_getter=self._get_latest_frame,
+                fresh_frame_capturer=self._capture_fresh,
+                action_executor=self._execute_action,
+                norm_cmd_converter=_convert_norm1000_cmd_to_session_space,
+                event_emitter=self._emit,
+                label_setter=self._set_label,
+                task_opener=self._open_task,
+                task_closer=self._close_task,
+                send_json=self._ws_send,
+                notify_session_ready=self._ready.set,
+                on_ttft_ms=self._set_ttft_ms,
+            )
+        return self._qwen
+
+    def _set_ttft_ms(self, latency_ms: float) -> None:
+        self.last_ttft_ms = latency_ms
 
     def _config_signature(self, prov: str) -> tuple[str, str, str, str]:
         cfg = self._get_cfg()
@@ -321,6 +357,8 @@ class RealtimeSessionBridge:
         self._conn_task = asyncio.create_task(self._connection_loop(prov, sig))
         try:
             await asyncio.wait_for(self._ready.wait(), timeout=8.0)
+            if prov == "qwen_realtime":
+                return self._ws is not None and self._qwen is not None and self._qwen.ready
             return self._ws is not None
         except TimeoutError:
             return False
@@ -342,9 +380,13 @@ class RealtimeSessionBridge:
             self._exec_worker_task.cancel()
             await asyncio.gather(self._exec_worker_task, return_exceptions=True)
         self._exec_worker_task = None
+        if self._qwen is not None:
+            await self._qwen.on_disconnected()
 
     async def aclose(self) -> None:
         self._closed = True
+        if self._qwen is not None:
+            await self._qwen.aclose()
         await self._teardown_socket()
 
     async def _ws_send(self, obj: dict[str, Any]) -> bool:
@@ -371,6 +413,10 @@ class RealtimeSessionBridge:
             self._step_count = 0
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
+        if self.provider == "qwen_realtime" or self.active_provider() == "qwen_realtime":
+            if self._qwen is not None:
+                await self._qwen.cancel_current(reason)
+            return
         self._turn_cancelled = True
         self._line_buf = ""
         while not self._exec_queue.empty():
@@ -388,7 +434,10 @@ class RealtimeSessionBridge:
     async def push_audio_24k(self, pcm24k: bytes) -> None:
         if not pcm24k or not await self.ensure_connected():
             return
-        if self.provider == "gemini_live":
+        if self.provider == "qwen_realtime":
+            pcm16k = self._pcm24_to_16k(pcm24k)
+            await self._qwen.push_audio_pcm16(pcm16k)
+        elif self.provider == "gemini_live":
             pcm16k = self._pcm24_to_16k(pcm24k)
             b64 = base64.b64encode(pcm16k).decode("ascii")
             await self._ws_send(
@@ -407,7 +456,12 @@ class RealtimeSessionBridge:
 
     async def push_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         self._frame_dirty_for_openai = True
-        if self.active_provider() != "gemini_live":
+        prov = self.active_provider()
+        if prov == "qwen_realtime":
+            if self._qwen is not None:
+                await self._qwen.push_frame(frame, change_ratio)
+            return
+        if prov != "gemini_live":
             return
         now = time.monotonic()
         # Stream changed screen frames into Gemini Live at ~1.25 FPS (or 3s heartbeat)
@@ -472,6 +526,9 @@ class RealtimeSessionBridge:
                 message=f"Could not connect to {self.active_provider()} WebSocket endpoint.",
             )
             return False
+
+        if self.provider == "qwen_realtime":
+            return await self._ensure_qwen().submit_text(goal)
 
         await self.cancel_current(reason="superseded_by_new_input")
         self._reset_turn_state(reset_steps=True)
@@ -631,7 +688,8 @@ class RealtimeSessionBridge:
     async def _connection_loop(self, provider: str, expected_sig: tuple[str, str, str, str]) -> None:
         import websockets
 
-        self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
+        if provider != "qwen_realtime":
+            self._exec_worker_task = asyncio.create_task(self._action_worker_loop())
         conn_params = inspect.signature(websockets.connect).parameters
         while not self._closed and self.active_provider() == provider and self._config_signature(provider) == expected_sig:
             cfg = self._get_cfg()
@@ -646,7 +704,12 @@ class RealtimeSessionBridge:
             try:
                 async with websockets.connect(ws_url, **ws_kwargs) as ws:
                     self._ws = ws
-                    if provider == "openai_realtime":
+                    if provider == "qwen_realtime":
+                        qwen = self._ensure_qwen()
+                        qwen.on_connected()
+                        await qwen.send_session_update()
+                        await qwen.consume(ws)
+                    elif provider == "openai_realtime":
                         await self._ws_send(
                             {
                                 "type": "session.update",
@@ -699,6 +762,9 @@ class RealtimeSessionBridge:
                 await asyncio.sleep(1.5)
             finally:
                 self._ws = None
+                if provider == "qwen_realtime" and self._qwen is not None:
+                    asyncio.create_task(self._qwen.on_disconnected())
+                    self._ready.set()
 
     async def _consume_openai_realtime(self, ws: Any) -> None:
         async for raw in ws:

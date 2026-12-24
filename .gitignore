@@ -1,5 +1,6 @@
 # Python / virtualenvs
 .venv/
+.venv-ui/
 venv/
 __pycache__/
 *.py[cod]
@@ -32,3 +33,7 @@ android/app/build/
 android/app/libs/*.aar
 android/app/src/main/assets/models/
 android/keystore/
+
+# Local build artifacts and optional bundled models
+linux/skydive-niri-input
+models/silero_vad.onnx

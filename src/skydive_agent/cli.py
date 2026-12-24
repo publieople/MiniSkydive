@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import io
 import json
+import os
 import sys
 import uvicorn
 from PIL import Image, ImageDraw
@@ -15,6 +16,16 @@ from .audio.asr import MockASR
 from .audio.asr_server import ASRServerConfig, create_asr_app
 from .audio.mic import list_input_devices, run_voice_client
 from .config import load_config
+
+
+def _sanitize_no_proxy_env() -> None:
+    """Drop bracketed IPv6 tokens such as ``[::1]`` that httpx rejects in NO_PROXY."""
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(key)
+        if not raw or "[" not in raw:
+            continue
+        items = [item.strip() for item in raw.split(",") if item.strip() and "[" not in item]
+        os.environ[key] = ",".join(items)
 
 
 def _make_synthetic_screen(label: str = "Desktop Ready") -> bytes:
@@ -32,6 +43,7 @@ def _make_synthetic_screen(label: str = "Desktop Ready") -> bytes:
 
 
 def main(argv: list[str] | None = None) -> None:
+    _sanitize_no_proxy_env()
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -45,7 +57,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--config", default="config.toml")
     s.add_argument("--host")
     s.add_argument("--port", type=int)
-    s.add_argument("--dialect", choices=["qwen4", "deepseek", "openai", "openai_realtime", "gemini", "gemini_live"])
+    s.add_argument("--dialect", choices=["qwen4", "deepseek", "openai", "openai_realtime", "gemini", "gemini_live", "qwen_realtime"])
     s.add_argument("--llm-base-url")
     s.add_argument("--model")
     s.add_argument("--vad-backend", choices=["auto", "silero", "energy"])

@@ -40,6 +40,7 @@ from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
+from ..pcm import resample_pcm16
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -71,19 +72,6 @@ def _is_incomplete_partial_prefix(text: str) -> bool:
     """Filter bare greetings/lead-ins during mid-speech partial ASR so they don't waste LLM calls."""
     compact = re.sub(r"[\s。，！？,.!?…~～、]+", "", text or "")
     return compact in _INCOMPLETE_PARTIAL_PREFIXES
-
-
-def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
-    """Fast linear PCM16 mono resampler (e.g. 24 kHz App mic -> 16 kHz Silero VAD)."""
-    if src_rate == dst_rate or len(pcm) < 4:
-        return pcm
-    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
-    n_src = samples.shape[0]
-    n_dst = max(1, int(round(n_src * dst_rate / float(src_rate))))
-    x_old = np.linspace(0.0, 1.0, num=n_src, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, num=n_dst, endpoint=False)
-    out = np.interp(x_new, x_old, samples)
-    return np.clip(np.round(out), -32768, 32767).astype(np.int16).tobytes()
 
 
 def _frame_size(frame: ScreenFrame | None) -> tuple[int, int]:
@@ -584,6 +572,7 @@ class SkydiveAppSession:
         self.client_capabilities: set[str] = set()
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._local_watch_seq: int = 0
         self._local_watch_prev_gray: np.ndarray | None = None
         self._local_watch_task: asyncio.Task[Any] | None = None
@@ -1034,7 +1023,10 @@ class SkydiveAppSession:
             except TimeoutError:
                 pass
         if self._realtime_active() and source != "voice":
-            await self._ensure_realtime_bridge().submit_text(goal)
+            bridge = self._ensure_realtime_bridge()
+            task = asyncio.create_task(self._submit_realtime_text_safe(bridge, goal))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
             return
         self._task_serial += 1
         tid = str(self._task_serial)
@@ -1264,10 +1256,16 @@ class SkydiveAppSession:
                 self.display_id = d["display"]
             if self._realtime_active():
                 if self.live_on and self.latest_app_frame is not None:
-                    await self._ensure_realtime_bridge().push_frame(
-                        self.latest_app_frame,
-                        float(d.get("change_ratio") or 0.0),
+                    bridge = self._ensure_realtime_bridge()
+                    task = asyncio.create_task(
+                        self._push_realtime_frame_safe(
+                            bridge,
+                            self.latest_app_frame,
+                            float(d.get("change_ratio") or 0.0),
+                        )
                     )
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
                 return
             await self._maybe_trigger_screen_watch(d)
             return
@@ -1315,13 +1313,17 @@ class SkydiveAppSession:
             self.live_on = True
             self._watch_paused_by_escape = False
             self.runtime.vad.reset()
-            if hasattr(self.runtime.asr, "prewarm"):
-                asyncio.create_task(self._prewarm_asr())
-            asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
+            rt_provider = resolve_realtime_provider(self.runtime.cfg.llm)
+            if rt_provider is not None:
+                asr_label = f"{rt_provider}:{self.runtime.cfg.llm.model}"
+            else:
+                if hasattr(self.runtime.asr, "prewarm"):
+                    asyncio.create_task(self._prewarm_asr())
+                asr_label = getattr(self.runtime.asr, "name", self.runtime.cfg.asr.model.split("/")[-1])
             await self.emit(
                 "live.state",
                 on=True,
-                provider=f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
+                provider=asr_label if rt_provider is not None else f"skydive:{self.runtime.vad.backend_name}+{asr_label}",
                 fps=1.0,
             )
             await self.set_label("Listening")
@@ -1557,6 +1559,27 @@ class SkydiveAppSession:
             await self.runtime.asr.prewarm()  # type: ignore[attr-defined]
         except Exception as exc:
             print(f"[ASR] Background prewarm warning: {exc}", flush=True)
+
+    async def _push_realtime_frame_safe(
+        self,
+        bridge: RealtimeSessionBridge,
+        frame: ScreenFrame,
+        change_ratio: float,
+    ) -> None:
+        try:
+            await bridge.push_frame(frame, change_ratio)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"[QWEN] background frame push failed: {exc}", flush=True)
+
+    async def _submit_realtime_text_safe(self, bridge: RealtimeSessionBridge, goal: str) -> None:
+        try:
+            await bridge.submit_text(goal)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"[QWEN] background text submit failed: {exc}", flush=True)
 
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the user presses physical Esc on macOS."""

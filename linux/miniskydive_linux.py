@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import subprocess
 import struct
 import sys
 import threading
@@ -36,7 +37,7 @@ from skydive_agent.actions.linux_executor import (
     get_linux_primary_bounds,
 )
 from skydive_agent.actions.parser import parse_action_line
-from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.pcm import resample_pcm16
 from skydive_agent.types import ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -323,6 +324,7 @@ class MiniSkydiveLinuxClient:
             if callable(getattr(self.root, "after", None)):
                 self.root.after(120, lambda: _set_x11_borderless_managed(int(self.root.winfo_id())))
         self._build_hud_overlays()
+        self._schedule_niri_placement()
 
         self._caption_expiry: float = 0.0
         self._cursor_expiry: float = 0.0
@@ -344,6 +346,71 @@ class MiniSkydiveLinuxClient:
         by = self.origin_y + max(32, self.screen_h - bar_h - self._sp(64))
         self.root.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
 
+    def _schedule_niri_placement(self) -> None:
+        """On niri, snap the WM-centered floating bar to the bottom center once mapped."""
+        if not os.environ.get("NIRI_SOCKET"):
+            return
+
+        def _worker() -> None:
+            for _ in range(14):
+                time.sleep(0.25)
+                if self.stop_flag.is_set():
+                    return
+                try:
+                    proc = subprocess.run(
+                        ["niri", "msg", "--json", "windows"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                    )
+                    if proc.returncode != 0:
+                        continue
+                    wins = json.loads(proc.stdout or "[]")
+                except Exception:
+                    continue
+                mine = [
+                    w
+                    for w in wins
+                    if isinstance(w, dict)
+                    and w.get("title") == "MiniSkydive"
+                    and w.get("is_floating")
+                ]
+                if not mine:
+                    continue
+                win = next((w for w in mine if w.get("is_focused")), mine[0])
+                lay = win.get("layout") or {}
+                pos = lay.get("tile_pos_in_workspace_view")
+                size = lay.get("window_size") or lay.get("tile_size")
+                if not pos or not size:
+                    continue
+                w, h = float(size[0]), float(size[1])
+                want_x = self.origin_x + max(8, (self.screen_w - w) / 2)
+                want_y = self.origin_y + max(8, self.screen_h - h - 24)
+                dx = round(want_x - float(pos[0]))
+                dy = round(want_y - float(pos[1]))
+                if abs(dx) <= 2 and abs(dy) <= 2:
+                    return
+                try:
+                    subprocess.run(
+                        [
+                            "niri",
+                            "msg",
+                            "action",
+                            "move-floating-window",
+                            "--id",
+                            str(win.get("id")),
+                            f"--x={dx:+d}",
+                            f"--y={dy:+d}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                    )
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="niri-bar-placement", daemon=True).start()
+
     def _build_floating_bar(self) -> None:
         tk = self.tk
         sp = self._sp
@@ -353,12 +420,12 @@ class MiniSkydiveLinuxClient:
         bar.bind("<B1-Motion>", self._on_drag_move)
         self.bar_frame = bar
 
-        self.dot_lbl = tk.Label(bar, text="●", fg="#34D399", bg="#111622", font=("Sans", 12, "bold"))
+        self.dot_lbl = tk.Label(bar, text="●", fg="#34D399", bg="#111622", font=("Noto Sans CJK SC", 12, "bold"))
         self.dot_lbl.pack(side="left", padx=(sp(12), sp(4)))
         self.dot_lbl.bind("<ButtonPress-1>", self._on_drag_start)
         self.dot_lbl.bind("<B1-Motion>", self._on_drag_move)
 
-        self.state_lbl = tk.Label(bar, text="LISTENING", fg="#E2E8F0", bg="#111622", font=("Sans", 9, "bold"), width=11, anchor="w")
+        self.state_lbl = tk.Label(bar, text="LISTENING", fg="#E2E8F0", bg="#111622", font=("Noto Sans CJK SC", 9, "bold"), width=11, anchor="w")
         self.state_lbl.pack(side="left", padx=(0, sp(6)))
         self.state_lbl.bind("<ButtonPress-1>", self._on_drag_start)
         self.state_lbl.bind("<B1-Motion>", self._on_drag_move)
@@ -366,52 +433,52 @@ class MiniSkydiveLinuxClient:
         # Outside-in right-pack order: [● LISTENING] [entry] [■ Stop] [🎙 Mic ON] [⚙] [✕]
         self.clear_btn = tk.Button(
             bar,
-            text="✕",
+            text="退出",
             command=self._quit_app,
             bg="#1E293B",
             fg="#FDA4AF",
             activebackground="#334155",
             relief="flat",
-            font=("Sans", 9, "bold"),
+            font=("Noto Sans CJK SC", 9, "bold"),
             padx=sp(8),
         )
         self.clear_btn.pack(side="right", padx=(sp(4), sp(12)), pady=sp(9))
 
         self.settings_btn = tk.Button(
             bar,
-            text="⚙",
+            text="设置",
             command=self._open_settings_dialog,
             bg="#1E293B",
             fg="#E2E8F0",
             activebackground="#334155",
             relief="flat",
-            font=("Sans", 10),
+            font=("Noto Sans CJK SC", 10),
             padx=sp(8),
         )
         self.settings_btn.pack(side="right", padx=(sp(4), sp(2)), pady=sp(9))
 
         self.mic_btn = tk.Button(
             bar,
-            text="● Mic ON",
+            text="麦克风 开",
             command=self._toggle_mic,
             bg="#1D4ED8",
             fg="#FFFFFF",
             activebackground="#2563EB",
             relief="flat",
-            font=("Sans", 9, "bold"),
+            font=("Noto Sans CJK SC", 9, "bold"),
             padx=sp(9),
         )
         self.mic_btn.pack(side="right", padx=(sp(6), sp(2)), pady=sp(9))
 
         self.stop_btn = tk.Button(
             bar,
-            text="■ Stop",
+            text="停止",
             command=self._on_stop_clicked,
             bg="#EF4444",
             fg="#FFFFFF",
             activebackground="#DC2626",
             relief="flat",
-            font=("Sans", 9, "bold"),
+            font=("Noto Sans CJK SC", 9, "bold"),
             padx=sp(8),
         )
 
@@ -421,7 +488,7 @@ class MiniSkydiveLinuxClient:
             fg="#F8FAFC",
             insertbackground="#38BDF8",
             relief="flat",
-            font=("Sans", 10),
+            font=("Noto Sans CJK SC", 10),
         )
         self.entry.pack(side="left", fill="x", expand=True, padx=sp(6), pady=sp(10), ipady=sp(4))
         self.entry.bind("<Button-1>", self._focus_entry)
@@ -484,7 +551,7 @@ class MiniSkydiveLinuxClient:
             text="",
             fg="#F8FAFC",
             bg="#0F172A",
-            font=("Sans", 11, "bold"),
+            font=("Noto Sans CJK SC", 11, "bold"),
             wraplength=min(sp(720), max(300, self.screen_w - sp(120))),
             justify="center",
             padx=sp(18),
@@ -507,7 +574,7 @@ class MiniSkydiveLinuxClient:
             text="↖ AI",
             fg="#FFFFFF",
             bg="#0284C7",
-            font=("Sans", 8, "bold"),
+            font=("Noto Sans CJK SC", 8, "bold"),
             padx=sp(5),
             pady=sp(2),
         )
@@ -574,7 +641,7 @@ class MiniSkydiveLinuxClient:
     def _apply_live_state(self, on: bool, *, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
         self.mic_btn.configure(
-            text="● Mic ON" if self.live_on else "○ Mic OFF",
+            text="麦克风 开" if self.live_on else "麦克风 关",
             bg="#1D4ED8" if self.live_on else "#334155",
         )
         if status_hint and not self.task_active:
@@ -621,8 +688,16 @@ class MiniSkydiveLinuxClient:
         self.caption_win.update_idletasks()
         cw = max(180, int(getattr(self.caption_win, "winfo_reqwidth", lambda: 280)() or 280))
         ch = max(36, int(getattr(self.caption_win, "winfo_reqheight", lambda: 44)() or 44))
-        cx = self.origin_x + max(16, (self.screen_w - cw) // 2)
-        cy = self.origin_y + max(24, self.screen_h - ch - self._sp(136))
+        try:
+            self.root.update_idletasks()
+            rx = int(self.root.winfo_rootx())
+            ry = int(self.root.winfo_rooty())
+            rw = int(self.root.winfo_width())
+        except Exception:
+            rx, ry, rw = self.origin_x, self.origin_y, self.screen_w
+        cx = rx + max(0, (rw - cw) // 2)
+        cx = max(self.origin_x + 8, min(self.origin_x + self.screen_w - cw - 8, cx))
+        cy = max(self.origin_y + 8, ry - ch - 8)
         self.caption_win.geometry(f"{cw}x{ch}+{cx}+{cy}")
         if callable(getattr(self.caption_win, "deiconify", None)):
             self.caption_win.deiconify()
@@ -722,8 +797,8 @@ class MiniSkydiveLinuxClient:
         win.attributes("-topmost", True)
 
         def add_field(label_txt: str, initial: str, *, secret: bool = False) -> Any:
-            tk.Label(win, text=label_txt, fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
-            ent = tk.Entry(win, bg="#1B2335", fg="#F8FAFC", insertbackground="#38BDF8", relief="flat", font=("Sans", 10), show="•" if secret else "")
+            tk.Label(win, text=label_txt, fg="#94A3B8", bg="#111622", font=("Noto Sans CJK SC", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
+            ent = tk.Entry(win, bg="#1B2335", fg="#F8FAFC", insertbackground="#38BDF8", relief="flat", font=("Noto Sans CJK SC", 10), show="•" if secret else "")
             ent.pack(fill="x", padx=sp(18), ipady=sp(4))
             self._bind_entry_shortcuts(ent)
             if initial:
@@ -733,16 +808,23 @@ class MiniSkydiveLinuxClient:
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
         dialect_var = tk.StringVar(value=str(llm_sec.get("dialect") or "deepseek"))
-        tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
+        tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Noto Sans CJK SC", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
         dial_row = tk.Frame(win, bg="#111622")
         dial_row.pack(fill="x", padx=sp(18))
         _known_default_urls = {
             "",
             "http://127.0.0.1:8000/v1",
+            "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
             "wss://api.openai.com/v1/realtime",
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
         }
-        _known_default_models = {"", "your-vision-model", "gpt-4o-realtime-preview", "gemini-2.0-flash-live-001"}
+        _known_default_models = {
+            "",
+            "your-vision-model",
+            "qwen3.8-omni-flash-realtime",
+            "gpt-4o-realtime-preview",
+            "gemini-2.0-flash-live-001",
+        }
         url_e: Any = None
         mod_e: Any = None
 
@@ -752,7 +834,14 @@ class MiniSkydiveLinuxClient:
             sel = dialect_var.get()
             cur_u = url_e.get().strip()
             cur_m = mod_e.get().strip()
-            if sel == "openai_realtime":
+            if sel == "qwen_realtime":
+                if cur_u in _known_default_urls:
+                    url_e.delete(0, "end")
+                    url_e.insert(0, "wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
+                if cur_m in _known_default_models:
+                    mod_e.delete(0, "end")
+                    mod_e.insert(0, "qwen3.8-omni-flash-realtime")
+            elif sel == "openai_realtime":
                 if cur_u in _known_default_urls:
                     url_e.delete(0, "end")
                     url_e.insert(0, "wss://api.openai.com/v1/realtime")
@@ -771,15 +860,20 @@ class MiniSkydiveLinuxClient:
                     url_e.delete(0, "end")
                     url_e.insert(0, "http://127.0.0.1:8000/v1")
 
-        for lbl_d, val_d in (("HTTP VLM", "deepseek"), ("OpenAI Realtime", "openai_realtime"), ("Gemini Live", "gemini_live")):
+        for lbl_d, val_d in (
+            ("Qwen Realtime", "qwen_realtime"),
+            ("HTTP VLM", "deepseek"),
+            ("OpenAI Realtime", "openai_realtime"),
+            ("Gemini Live", "gemini_live"),
+        ):
             tk.Radiobutton(dial_row, text=lbl_d, variable=dialect_var, value=val_d, command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=(0, sp(10)))
 
         url_e = add_field("API Base URL / Realtime WS URL", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
-        mod_e = add_field("Model ID (e.g. VLM, gpt-4o-realtime-preview, gemini-2.0-flash-live)", str(llm_sec.get("model") or cfg_data.get("model") or ""))
+        mod_e = add_field("Model ID (e.g. qwen3.8-omni-flash-realtime, VLM, gpt-4o-realtime-preview)", str(llm_sec.get("model") or cfg_data.get("model") or ""))
         key_e = add_field("API Key (leave blank to keep existing)", "", secret=True)
 
         asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
-        tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
+        tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Noto Sans CJK SC", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
         asr_row = tk.Frame(win, bg="#111622")
         asr_row.pack(fill="x", padx=sp(18))
         tk.Radiobutton(asr_row, text="Local SenseVoice", variable=asr_mode_var, value="local", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
@@ -787,7 +881,7 @@ class MiniSkydiveLinuxClient:
         asr_key_e = add_field("Remote ASR API Key (optional)", "", secret=True)
 
         tgt_var = tk.StringVar(value="android" if dev_data.get("configured_target") == "android" else "linux")
-        tk.Label(win, text="Control Target & Virtual Cursor", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
+        tk.Label(win, text="Control Target & Virtual Cursor", fg="#94A3B8", bg="#111622", font=("Noto Sans CJK SC", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
         tgt_row = tk.Frame(win, bg="#111622")
         tgt_row.pack(fill="x", padx=sp(18))
         tk.Radiobutton(tgt_row, text="■ Linux Desktop", variable=tgt_var, value="linux", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
@@ -814,7 +908,7 @@ class MiniSkydiveLinuxClient:
             text="" if backend_reachable else f"⚠ Local runtime is offline ({http_base}). Settings will be saved locally.",
             fg="#FCA5A5",
             bg="#111622",
-            font=("Sans", 8, "bold"),
+            font=("Noto Sans CJK SC", 8, "bold"),
             anchor="w",
             justify="left",
             wraplength=sp(460),
@@ -883,7 +977,7 @@ class MiniSkydiveLinuxClient:
                 status_notice_lbl.configure(text=f"⚠ {err_msg}")
 
         tk.Button(btn_row, text="Open Web Mirror", command=lambda: webbrowser.open(f"{http_base}/console"), bg="#1E293B", fg="#E2E8F0", relief="flat", padx=sp(10), pady=sp(5)).pack(side="left")
-        tk.Button(btn_row, text="Save & Apply", command=save_all, bg="#0284C7", fg="#FFFFFF", relief="flat", font=("Sans", 9, "bold"), padx=sp(14), pady=sp(5)).pack(side="right")
+        tk.Button(btn_row, text="Save & Apply", command=save_all, bg="#0284C7", fg="#FFFFFF", relief="flat", font=("Noto Sans CJK SC", 9, "bold"), padx=sp(14), pady=sp(5)).pack(side="right")
         tk.Button(btn_row, text="Close", command=win.destroy, bg="#1E293B", fg="#CBD5E1", relief="flat", padx=sp(10), pady=sp(5)).pack(side="right", padx=(0, sp(8)))
 
         win.update_idletasks()
@@ -1231,7 +1325,9 @@ class MiniSkydiveLinuxClient:
                             elif etype == "live.transcript":
                                 t_txt = str(d.get("text") or "").strip()
                                 if t_txt:
-                                    self.ui_queue.put(("say", f"🎙 {t_txt}"))
+                                    role = str(d.get("role") or "user").lower()
+                                    prefix = "助手：" if role == "assistant" else "你："
+                                    self.ui_queue.put(("say", f"{prefix}{t_txt}"))
                             elif etype == "ink.draw":
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":

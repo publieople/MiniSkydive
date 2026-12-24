@@ -166,7 +166,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
-        if hasattr(rt.asr, "prewarm"):
+        if resolve_realtime_provider(rt.cfg.llm) is None and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         try:
             yield
@@ -300,7 +300,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.asr.api_key_cleared = val == ""
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
-        if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
+        if (
+            resolve_realtime_provider(rt.cfg.llm) is None
+            and rt.cfg.asr.mode.strip().lower() == "local"
+            and hasattr(rt.asr, "prewarm")
+        ):
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
 

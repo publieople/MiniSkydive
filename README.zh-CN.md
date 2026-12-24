@@ -124,13 +124,13 @@ https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
 
 ## 开放模型配置（URL / Model / Token）
 
-全面兼容**任意 OpenAI 格式 HTTP 视觉大模型**、**OpenAI Realtime 双向 WebSocket 接口**与 **Google Gemini Live 原生实时音视频流接口**，并提供可开关的**虚拟 AI 鼠标光标（`↖ AI` 平滑滑行指示器）**：
+全面兼容**任意 OpenAI 格式 HTTP 视觉大模型**、**OpenAI Realtime 双向 WebSocket 接口**、**Google Gemini Live 原生实时音视频流接口**与**阿里云百炼 Qwen Omni Realtime**，并提供可开关的**虚拟 AI 鼠标光标（`↖ AI` 平滑滑行指示器）**：
 
 | 配置方式 | 使用方法 |
 | :--- | :--- |
-| **桌面端 App 界面（`macOS` / `Windows` / `Linux`）** | 点击悬浮栏右侧 **`⚙`**（或 macOS **Settings → API &amp; Model**）→ 选择 **HTTP VLM**、**OpenAI Realtime** 或 **Gemini Live**，按需开关 **Virtual AI Cursor**，填写 **URL**、**Model** 与 **API Token** → **Save &amp; Apply**（免重启实时热切） |
-| **本地 `.env.local`** | `cp .env.example .env.local` 并配置 `SKYDIVE_API_BASE_URL`、`SKYDIVE_MODEL`、`SKYDIVE_API_TOKEN`（已被 Git 忽略） |
-| **项目 [`config.toml`](config.toml)** | 直接编辑 `[llm]` 与 `[agent]` 中的 `dialect`（`deepseek` / `openai_realtime` / `gemini_live`）、`base_url`、`model`、`virtual_cursor` |
+| **桌面端 App 界面（`macOS` / `Windows` / `Linux`）** | 点击悬浮栏右侧 **`⚙`**（或 macOS **Settings → API &amp; Model**）→ 选择 **HTTP VLM**、**OpenAI Realtime**、**Gemini Live** 或 **Qwen Realtime**，按需开关 **Virtual AI Cursor**，填写 **URL**、**Model** 与 **API Token** → **Save &amp; Apply**（免重启实时热切） |
+| **本地 `.env.local`** | `cp .env.example .env.local` 并配置 `SKYDIVE_API_BASE_URL`、`SKYDIVE_MODEL`、`SKYDIVE_API_TOKEN`；Qwen Realtime 默认读取 `DASHSCOPE_API_KEY`（已被 Git 忽略） |
+| **项目 [`config.toml`](config.toml)** | 直接编辑 `[llm]` 与 `[agent]` 中的 `dialect`（`deepseek` / `qwen_realtime` / `openai_realtime` / `gemini_live`）、`base_url`、`model`、`api_key_env`、`voice`、`virtual_cursor` |
 | **运行时 HTTP 接口** | 无需重启，通过 `GET` / `POST http://127.0.0.1:8790/v1/config` 动态热切换 |
 
 ```bash
@@ -156,11 +156,22 @@ curl -X POST http://127.0.0.1:8790/v1/config \
     "token": "sk-your-openai-api-key",
     "virtual_cursor": true
   }'
+
+# 示例 3：全双工 Qwen Omni Realtime（需要 .env.local 中的 DASHSCOPE_API_KEY）
+curl -X POST http://127.0.0.1:8790/v1/config \
+  -H "Content-Type: application/json" \
+  -d '{
+    "dialect": "qwen_realtime",
+    "url": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+    "model": "qwen3.8-omni-flash-realtime",
+    "virtual_cursor": true
+  }'
 ```
 
 > **模型与协议说明：**
 > - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。
 > - **全双工 Realtime 流式接口（`openai_realtime` / `gemini_live`）**：原生支持 **OpenAI Realtime API**（`/v1/realtime`）与 **Google Gemini Live API**（`BidiGenerateContent`，如 `gemini-2.0-flash-live-001`，内置 `contextWindowCompression` 与 `sessionResumption` 长会话续接），自动适配 Windows 系统代理（Clash / v2rayN）。
+> - **Qwen Omni Realtime（`qwen_realtime`，本项目 fork 默认）**：直连阿里云百炼 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`，支持 16 kHz 语音输入、24 kHz 语音输出、语义 VAD 打断、`gummy-realtime-v1` 中文语音转写、实时屏幕帧与 `computer_*` 工具调用；在 `.env.local` 写入 `DASHSCOPE_API_KEY=...` 即可启动，可用 `voice` 覆盖音色。
 > - **语音识别模型（ASR）**：默认内置本地 `SenseVoice-Small int8` 流式语音模型（零 API Key 开箱即用），也支持随时切换 **Remote API**（使用原生 Realtime 语音流模式时音频直连实时大模型，无需额外 ASR）。
 
 <br />

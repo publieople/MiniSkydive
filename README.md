@@ -124,13 +124,13 @@ We evaluate **MiniSkydive** across three core capabilities required for live hum
 
 ## Open API Configuration (URL, Model &amp; Token)
 
-Bring **any OpenAI-compatible HTTP Vision LLM**, **OpenAI Realtime WebSocket API**, or **Google Gemini Live WebSocket API**, plus toggleable **Virtual AI Cursor** (`↖ AI` pointer glide indicator). Configure your **Protocol Mode**, **URL**, **Model**, and **API Token** in whichever way fits your workflow:
+Bring **any OpenAI-compatible HTTP Vision LLM**, **OpenAI Realtime WebSocket API**, **Google Gemini Live WebSocket API**, or **Alibaba Cloud Bailian Qwen Omni Realtime**, plus toggleable **Virtual AI Cursor** (`↖ AI` pointer glide indicator). Configure your **Protocol Mode**, **URL**, **Model**, and **API Token** in whichever way fits your workflow:
 
 | Method | How to Configure |
 | :--- | :--- |
-| **Desktop App UI (`macOS` / `Windows` / `Linux`)** | Click **`⚙`** on the Floating Bar (or **Settings → API &amp; Model** on macOS) → select **HTTP VLM**, **OpenAI Realtime**, or **Gemini Live**, toggle **Virtual AI Cursor**, enter **URL**, **Model**, and **API Token** → **Save &amp; Apply** (hot-switches live without restart) |
-| **Local `.env.local`** | `cp .env.example .env.local` and set `SKYDIVE_API_BASE_URL`, `SKYDIVE_MODEL`, `SKYDIVE_API_TOKEN` *(git-ignored)* |
-| **Project [`config.toml`](config.toml)** | Edit `dialect` (`deepseek` / `openai_realtime` / `gemini_live`), `base_url`, `model`, and `virtual_cursor` under `[llm]` and `[agent]` |
+| **Desktop App UI (`macOS` / `Windows` / `Linux`)** | Click **`⚙`** on the Floating Bar (or **Settings → API &amp; Model** on macOS) → select **HTTP VLM**, **OpenAI Realtime**, **Gemini Live**, or **Qwen Realtime**, toggle **Virtual AI Cursor**, enter **URL**, **Model**, and **API Token** → **Save &amp; Apply** (hot-switches live without restart) |
+| **Local `.env.local`** | `cp .env.example .env.local` and set `SKYDIVE_API_BASE_URL`, `SKYDIVE_MODEL`, `SKYDIVE_API_TOKEN`; Qwen Realtime reads `DASHSCOPE_API_KEY` by default *(git-ignored)* |
+| **Project [`config.toml`](config.toml)** | Edit `dialect` (`deepseek` / `qwen_realtime` / `openai_realtime` / `gemini_live`), `base_url`, `model`, `api_key_env`, `voice`, and `virtual_cursor` under `[llm]` and `[agent]` |
 | **Runtime HTTP API** | Live-switch without restarting via `GET` / `POST http://127.0.0.1:8790/v1/config` |
 
 ```bash
@@ -156,11 +156,22 @@ curl -X POST http://127.0.0.1:8790/v1/config \
     "token": "sk-your-openai-api-key",
     "virtual_cursor": true
   }'
+
+# Example 3: Full-duplex Qwen Omni Realtime (needs DASHSCOPE_API_KEY in .env.local)
+curl -X POST http://127.0.0.1:8790/v1/config \
+  -H "Content-Type: application/json" \
+  -d '{
+    "dialect": "qwen_realtime",
+    "url": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+    "model": "qwen3.8-omni-flash-realtime",
+    "virtual_cursor": true
+  }'
 ```
 
 > **Model &amp; Protocol Support:**
 > - **HTTP Vision Reasoning LLM (`dialect: "deepseek"`)**: Supports any OpenAI-compatible `/v1/chat/completions` vision model (`image_url`).
 > - **Realtime Full-Duplex Streaming (`openai_realtime` / `gemini_live`)**: Native bidirectional WebSocket streaming for **OpenAI Realtime API** (`/v1/realtime`) and **Google Gemini Live API** (`BidiGenerateContent`, e.g. `gemini-2.0-flash-live-001`, with automatic `contextWindowCompression` and `sessionResumption`), compatible out of the box with Windows System Proxy (Clash / v2rayN).
+> - **Qwen Omni Realtime (`qwen_realtime`, the default in this fork)**: Connects to Alibaba Cloud Bailian `wss://dashscope.aliyuncs.com/api-ws/v1/realtime` with 16 kHz audio input, 24 kHz audio output, semantic-VAD barge-in, `gummy-realtime-v1` Chinese transcription, live screen frames, and `computer_*` tool calls. Put `DASHSCOPE_API_KEY=...` in `.env.local`; use `voice` to override the voice.
 > - **Speech Recognition (ASR)**: Ships with **built-in on-device streaming ASR (`SenseVoice-Small int8`)** enabled by default (~20 ms partial latency, zero ASR API key required), or switch to **Remote API** anytime (and bypassed automatically when using native Realtime voice streaming).
 
 <br />
