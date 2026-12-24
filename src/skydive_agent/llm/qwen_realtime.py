@@ -157,10 +157,13 @@ def build_qwen_system_prompt() -> str:
         "active_window_title 是浏览器当前页面标题：如果显示 Page not found、404、找不到或页面与目标不符，"
         "说明地址或操作有误，要根据窗口标题或搜索重新找到正确地址再试，不能当作成功。用户说“我的 GitHub/"
         "个人主页/博客”但你不知道准确用户名或地址时，不要凭空猜用户名，先用浏览器搜索或查看已登录页面找到正确地址。\n\n"
-        "11b. 需要找自己的 GitHub 用户名时，先打开 https://github.com/settings/profile 读取页面上的用户名，"
-        "再访问 https://github.com/<用户名>；如果它跳转到登录页，就如实告诉用户需要登录，不要反复打开 "
+        "11b. 需要找自己的 GitHub 用户名时，先打开 https://github.com/settings/profile 查看页面左上角头像旁的"
+        "账号名称（形如 显示名 (username)，括号里的是用户名）；整屏看不清就只放大左上角 x=0..500、y=0..250 "
+        "区域确认。如果看不到或无法辨认，就如实告诉用户无法确认，绝不要猜用户名，也不要把其他页面上的名字当用户名。"
+        "确认后再访问 https://github.com/<用户名>；如果跳转到登录页，就如实告诉用户需要登录，不要反复打开 "
         "https://github.com/login 或 github.com 首页。同一个 URL 在一个任务里只允许调用一次 "
-        "computer_open_url；重复打开会新增冗余标签页，系统会直接拒绝第二次调用。\n"
+        "computer_open_url；重复打开会被系统拒绝，此时不要用 Ctrl+L 输入网址绕过，"
+        "如果当前是 404/错误页可按 Ctrl+W 关闭当前标签页回到之前的页面，仍无法继续就如实告诉用户。\n"
         "12. 小字、图标或小按钮看不清、点不准时，先用 computer_zoom(x, y, width, height) 放大那一小块："
         "矩形坐标相对你当前看到的截图（0..1000），放大后会给你一张高分辨率局部图；"
         "之后的点击、拖拽、滚动坐标都相对这张放大图（仍是 0..1000），系统会自动换算回真实屏幕。"
@@ -1384,8 +1387,8 @@ class QwenRealtimeController:
                     self._last_action_change = None
                     return (
                         f"error: 本轮任务已经打开过 {url_key}，不会重复新开标签页。"
-                        "请直接查看当前截图或用 computer_list_windows 检查窗口；"
-                        "如果页面不对，改用其他方式（如点击页面链接）或如实告诉用户。"
+                        "请直接查看当前页面；如果当前是 404/错误页，按 Ctrl+W 关闭当前标签页即可回到之前的页面。"
+                        "不要用 Ctrl+L 输入网址绕过，也不要继续猜用户名；仍无法完成就如实告诉用户。"
                     )
             res = await self._execute_action(mapped, action_frame)
             if not res.ok:
@@ -1409,8 +1412,9 @@ class QwenRealtimeController:
                     if "page not found" in lowered or "404" in lowered:
                         self._last_action_change = False
                         return (
-                            f"error: open_url landed on a 404 page ({title}); "
-                            "the URL or username is wrong, find the correct one instead of continuing"
+                            f"error: open_url landed on a 404 page ({title}); the URL or username is wrong. "
+                            "不要猜用户名，不要用 Ctrl+L 重输已打开过的 URL；可按 Ctrl+W 关闭当前错误标签页"
+                            "回到之前的页面，或如实告诉用户无法确认正确地址，不要当作成功。"
                         )
             verify = await self._verify_after_action(
                 before_frame,

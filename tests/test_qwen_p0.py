@@ -272,6 +272,20 @@ class QwenP0Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(third.startswith("ok:"), third)
         self.assertEqual(len(ctl.actions), 2)
 
+    async def test_open_url_404_guides_close_tab_not_guessing(self) -> None:
+        ctl = FakeController()
+        ctl._note_user_turn("打开我的 GitHub 主页", "text")
+        with patch.object(
+            qr, "_browser_active_title", lambda: "Page not found · GitHub - Google Chrome"
+        ):
+            result = await ctl._execute_tool(
+                "computer_open_url", {"url": "https://github.com/not-a-real-user-xyz"}
+            )
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("404", result)
+        self.assertIn("Ctrl+W", result)
+        self.assertIn("不要猜用户名", result)
+
     async def test_voice_command_creates_response_after_vad(self) -> None:
         ctl = FakeController()
         ctl.fresh = _frame(seq=5)
