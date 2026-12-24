@@ -278,6 +278,7 @@ class MiniSkydiveLinuxClient:
         tk_module: Any = None,
         owns_backend: bool = False,
         virtual_cursor: bool = True,
+        headless: bool = False,
     ) -> None:
         if tk_module is None:
             import tkinter as tk_mod
@@ -289,6 +290,7 @@ class MiniSkydiveLinuxClient:
         self.max_edge = max_edge
         self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
+        self.headless = bool(headless)
         saved = _load_saved_linux_settings()
         self.virtual_cursor_enabled = bool(saved.get("virtual_cursor", virtual_cursor))
         self.session_id: str = ""
@@ -324,7 +326,10 @@ class MiniSkydiveLinuxClient:
             if callable(getattr(self.root, "after", None)):
                 self.root.after(120, lambda: _set_x11_borderless_managed(int(self.root.winfo_id())))
         self._build_hud_overlays()
-        self._schedule_niri_placement()
+        if self.headless:
+            self.root.withdraw()
+        else:
+            self._schedule_niri_placement()
 
         self._caption_expiry: float = 0.0
         self._cursor_expiry: float = 0.0
@@ -681,6 +686,8 @@ class MiniSkydiveLinuxClient:
 
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
         clean = text.strip()
+        if self.headless:
+            return
         if not clean:
             self._hide_caption()
             return
@@ -711,7 +718,7 @@ class MiniSkydiveLinuxClient:
             self.caption_win.withdraw()
 
     def _move_virtual_cursor(self, px: int, py: int, verb: str = "move") -> None:
-        if not self.virtual_cursor_enabled:
+        if self.headless or not self.virtual_cursor_enabled:
             return
         tx = float(max(0, min(self.screen_w - 1, int(px))))
         ty = float(max(0, min(self.screen_h - 1, int(py))))
@@ -1281,8 +1288,8 @@ class MiniSkydiveLinuxClient:
                                                 break
                                             if opened_rate != 24000:
                                                 pcm = resample_pcm16(pcm, opened_rate, 24000)
-                                            aud_seq += 1
-                                            await ws.send(MEDIA_HEADER.pack(2, time.monotonic() - t0, aud_seq) + pcm)
+                                        aud_seq += 1
+                                        await ws.send(MEDIA_HEADER.pack(2, time.monotonic() - t0, aud_seq) + pcm)
                                     break
                                 except asyncio.CancelledError:
                                     raise
@@ -1491,6 +1498,7 @@ def main() -> None:
     ap.add_argument("--max-edge", type=int, default=1280)
     ap.add_argument("--owns-backend", action="store_true")
     ap.add_argument("--no-virtual-cursor", action="store_true")
+    ap.add_argument("--headless", action="store_true", help="Run without showing the floating Tk window")
     args = ap.parse_args()
     http_console = args.url.replace("wss://", "https://").replace("ws://", "http://").split("/v1/")[0] + "/console"
     tk_mod, _ = _load_tk_or_fallback(http_console)
@@ -1500,6 +1508,7 @@ def main() -> None:
         tk_module=tk_mod,
         owns_backend=bool(args.owns_backend),
         virtual_cursor=not bool(args.no_virtual_cursor),
+        headless=bool(args.headless),
     ).run()
 
 

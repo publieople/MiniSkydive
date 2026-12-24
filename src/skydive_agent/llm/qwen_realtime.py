@@ -16,6 +16,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -117,6 +118,15 @@ def build_qwen_system_prompt() -> str:
         "4. 工具返回失败时，检查窗口和坐标后重试一次；仍失败就如实告诉用户，不要编造成功。\n"
         "5. 用户说话打断你时，立即停止当前回答并听从新指令。\n"
         "6. 闲聊或无需操作时直接用语音回答，不调用工具。\n\n"
+        "7. 当用户只是询问屏幕内容、询问有哪些窗口或应用时，只调用一次 computer_list_windows，"
+        "然后立刻用语音回答；严禁为了查看或查询而点击、输入文字、按快捷键、按 Enter 或打开应用。\n"
+        "8. 只有用户明确要求“输入/打字/发送/搜索/按回车/打开某个应用或网址”等动作时，才可以用 "
+        "computer_click/computer_type/computer_key/computer_open_*。输入文字或按 Enter 之前，"
+        "必须确认焦点窗口就是用户指定的目标；无法确认就先问用户，绝不能把文字或回车发到聊天窗口。\n"
+        "9. 如果用户的话很短、含糊或转写不完整（例如只有一两个词），不要调用任何工具，先用语音请用户重说或确认意图；"
+        "绝不要用 computer_type 把用户的话打进任何窗口来“查询”。\n"
+        "10. 不要重复调用同一个工具，也不要用 computer_wait 反复等待；工具结果已经足够回答就立即回答，"
+        "同一动作失败最多重试一次。\n\n"
         "安全：删除文件、发送消息、支付、修改系统设置、关闭有未保存内容的窗口等高风险操作，必须先口头向用户确认；"
         "绝不替用户输入密码、验证码或访问凭据。"
     )
@@ -258,6 +268,18 @@ QWEN_TOOL_SPECS: list[dict[str, Any]] = [
 
 
 def build_qwen_session_update(cfg: LLMConfig) -> dict[str, Any]:
+    vad_type = sanitize_ascii_field(getattr(cfg, "turn_detection_type", "") or "") or "server_vad"
+    turn_detection: dict[str, Any] = {
+        "type": vad_type,
+        "create_response": True,
+        "interrupt_response": True,
+        "threshold": float(getattr(cfg, "turn_detection_threshold", 0.5)),
+        "silence_duration_ms": int(getattr(cfg, "turn_detection_silence_ms", 1500)),
+        "prefix_padding_ms": int(getattr(cfg, "turn_detection_prefix_padding_ms", 500)),
+    }
+    if vad_type.startswith("semantic_vad"):
+        eagerness = sanitize_ascii_field(getattr(cfg, "semantic_vad_eagerness", "") or "") or "low"
+        turn_detection["eagerness"] = eagerness
     session: dict[str, Any] = {
         "modalities": ["text", "audio"],
         "input_audio_format": "pcm16",
@@ -265,12 +287,7 @@ def build_qwen_session_update(cfg: LLMConfig) -> dict[str, Any]:
         "instructions": build_qwen_system_prompt(),
         "tools": QWEN_TOOL_SPECS,
         "tool_choice": "auto",
-        "turn_detection": {
-            "type": "semantic_vad",
-            "eagerness": "low",
-            "create_response": True,
-            "interrupt_response": True,
-        },
+        "turn_detection": turn_detection,
         "input_audio_transcription": {"model": "gummy-realtime-v1", "language": "zh"},
     }
     voice = sanitize_ascii_field(getattr(cfg, "voice", "") or "")
@@ -490,10 +507,17 @@ class QwenRealtimeController:
         self._response_active = False
         self._response_cancelled = False
         self._response_index = 0
+        self._text_mode = False
         self._first_audio_logged = False
         self._task_open = False
         self._tool_busy = False
         self._step_count = 0
+        self._last_user_text = ""
+        self._last_user_source = ""
+        self._readonly_request = False
+        self._ambiguous_voice = False
+        self._tool_call_counts: dict[str, int] = {}
+        self._tool_locked = False
         self._player: QwenAudioPlayer | None = None
         self._tool_task: asyncio.Task[Any] | None = None
         self._user_transcript: list[str] = []
@@ -518,11 +542,14 @@ class QwenRealtimeController:
         self._user_speaking = False
         self._response_active = False
         self._response_cancelled = False
+        self._text_mode = False
         self._first_audio_logged = False
         self._user_transcript = []
         self._assistant_transcript = []
         self._assistant_text = []
         self._final_transcript = ""
+        self._tool_call_counts = {}
+        self._tool_locked = False
         self.last_ttft_ms = None
         self._turn_t0 = 0.0
         self._speech_stopped_at = None
@@ -532,8 +559,22 @@ class QwenRealtimeController:
             asyncio.create_task(self._close_task("stopped", "reconnected"))
 
     async def send_session_update(self) -> None:
-        cfg = self._get_cfg()
-        await self._send({"type": "session.update", "session": build_qwen_session_update(cfg)})
+        await self._send_session_update(text_only=False)
+
+    async def _send_session_update(self, *, text_only: bool) -> None:
+        session = build_qwen_session_update(self._get_cfg())
+        if text_only:
+            session["modalities"] = ["text"]
+            session["turn_detection"] = None
+            session["input_audio_transcription"] = None
+        await self._send({"type": "session.update", "session": session})
+
+    async def _set_text_mode(self, enabled: bool) -> None:
+        """切换实时会话的输出模态；文本输入用纯文本响应，避免生成无用音频。"""
+        if self._text_mode == enabled:
+            return
+        self._text_mode = enabled
+        await self._send_session_update(text_only=enabled)
 
     async def _send(self, obj: dict[str, Any]) -> bool:
         self._event_serial += 1
@@ -571,6 +612,8 @@ class QwenRealtimeController:
     # ------------------------------------------------------------------ audio / frames
     async def push_audio_pcm16(self, pcm16: bytes, *, force_silence: bool = False) -> None:
         if not pcm16:
+            return
+        if self._text_mode and not force_silence:
             return
         if self._half_duplex and self._is_playing():
             pcm16 = b"\x00" * len(pcm16)
@@ -679,6 +722,8 @@ class QwenRealtimeController:
             await self._close_task(outcome, reason)
         except Exception as exc:  # noqa: BLE001
             print(f"[QWEN] close task failed: {exc}", flush=True)
+        if self._text_mode:
+            await self._set_text_mode(False)
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_gen += 1
@@ -689,12 +734,17 @@ class QwenRealtimeController:
         await self._cancel_tool_task()
         await self._stop_player()
         await self._close_open_task("cancelled", reason)
+        if self._text_mode:
+            await self._set_text_mode(False)
 
-    async def submit_text(self, goal: str) -> bool:
+    async def submit_text(self, goal: str, *, text_only: bool = False) -> bool:
         if not await self._ensure_ws_ready():
             await self._emit("error", code="qwen", message="无法连接 Qwen Realtime WebSocket。")
             return False
+        self._note_user_turn(goal, "text")
         await self.cancel_current("superseded_by_new_input")
+        if text_only:
+            await self._set_text_mode(True)
         self._turn_gen += 1
         self._response_cancelled = False
         self._step_count = 0
@@ -703,17 +753,26 @@ class QwenRealtimeController:
         await self._set_label("Working", "Action")
         await self._emit("live.transcript", role="user", text=goal, final=True)
         await self._send_latest_frame(force_fresh=True)
+        model_text = goal
+        if text_only:
+            model_text = (
+                "（这是用户从顶栏输入框直接发送的文字，拼写准确、不是语音转写，也确实是在要求你执行；"
+                "不要把“太短、含糊、转写不完整”作为拒绝理由。）\n" + goal
+            )
         await self._send(
             {
                 "type": "conversation.item.create",
                 "item": {
                     "type": "message",
                     "role": "user",
-                    "content": [{"type": "input_text", "text": goal}],
+                    "content": [{"type": "input_text", "text": model_text}],
                 },
             }
         )
-        await self._send({"type": "response.create"})
+        response_req: dict[str, Any] = {"type": "response.create"}
+        if text_only:
+            response_req["response"] = {"modalities": ["text"]}
+        await self._send(response_req)
         return True
 
     async def _ensure_ws_ready(self) -> bool:
@@ -721,6 +780,43 @@ class QwenRealtimeController:
         return self.ready
 
     # ------------------------------------------------------------------ tool execution
+    _READONLY_RE = re.compile(
+        r"(?:列出|看看|看一下|显示|告诉我|有哪些|哪些|什么).{0,16}(?:窗口|屏幕|桌面)"
+        r"|(?:窗口|屏幕|桌面).{0,16}(?:有哪些|哪些|有什么|什么|列出|显示)"
+    )
+    _MUTATING_TOOLS = {
+        "click",
+        "double_click",
+        "right_click",
+        "drag",
+        "scroll",
+        "type",
+        "key",
+        "press",
+        "hotkey",
+        "open_app",
+        "open_url",
+        "activate_window",
+        "wait",
+    }
+
+    def _note_user_turn(self, text: str, source: str) -> None:
+        """记住用户本轮的话并重置安全护栏状态。"""
+        cleaned = (text or "").strip()
+        self._last_user_text = cleaned
+        self._last_user_source = source
+        self._tool_call_counts = {}
+        self._tool_locked = False
+        self._readonly_request = bool(self._READONLY_RE.search(cleaned))
+        compact = re.sub(r"[\s，。！？、,.!?~～…:：;；\"'“”‘’()（）]+", "", cleaned)
+        self._ambiguous_voice = source == "voice" and len(compact) <= 3
+        if self._readonly_request or self._ambiguous_voice:
+            print(
+                f"[QWEN] guard: source={source} readonly={self._readonly_request} "
+                f"ambiguous={self._ambiguous_voice} text={cleaned[:80]}",
+                flush=True,
+            )
+
     def _build_action_command(self, name: str, args: dict[str, Any]) -> ActionCommand | None:
         raw = name[len("computer_"):] if name.startswith("computer_") else name
         try:
@@ -782,6 +878,15 @@ class QwenRealtimeController:
 
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> str:
         raw = name[len("computer_"):] if name.startswith("computer_") else name
+        if self._tool_locked:
+            return "error: 工具调用已锁定；请停止操作并简短告诉用户。"
+        if self._ambiguous_voice:
+            return "error: 用户的话过短或不清晰，禁止调用任何工具；请先用语音请用户重说或确认意图。"
+        if self._readonly_request and raw in self._MUTATING_TOOLS:
+            return (
+                "error: 当前是只读查看请求，只能使用 computer_list_windows；"
+                "禁止点击、输入、按键或等待，请直接用已有信息回答。"
+            )
         try:
             if raw == "list_windows":
                 return await asyncio.to_thread(_list_linux_windows)
@@ -812,7 +917,11 @@ class QwenRealtimeController:
     async def _run_tool_calls(self, calls: list[dict[str, Any]], gen: int) -> None:
         self._tool_busy = True
         try:
-            max_steps = max(1, int(self._get_max_steps()))
+            try:
+                qwen_cap = max(1, int(os.environ.get("SKYDIVE_QWEN_MAX_STEPS", "10")))
+            except ValueError:
+                qwen_cap = 10
+            max_steps = max(1, min(int(self._get_max_steps()), qwen_cap))
             reached_max = False
             for item in calls:
                 if gen != self._turn_gen or self._user_speaking or self._response_cancelled:
@@ -826,6 +935,28 @@ class QwenRealtimeController:
                         args = {}
                 except json.JSONDecodeError:
                     args = {}
+                signature = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+                self._tool_call_counts[signature] = self._tool_call_counts.get(signature, 0) + 1
+                if self._tool_call_counts[signature] > 1:
+                    print(f"[QWEN] repeated tool call blocked: {signature[:200]}", flush=True)
+                    self._tool_locked = True
+                    result = "error: 重复的工具调用已被阻止；立即等待用户的新指令。"
+                    await self._send(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {"type": "function_call_output", "call_id": call_id, "output": result},
+                        }
+                    )
+                    await self._stop_player()
+                    await self._close_open_task("cancelled", "tool_loop")
+                    await self._emit(
+                        "live.transcript",
+                        role="assistant",
+                        text="我检测到自己在重复操作，已经停下。请重新告诉我你要做什么。",
+                        final=True,
+                    )
+                    await self._set_label("Listening", None)
+                    return
                 self._step_count += 1
                 if self._step_count > max_steps:
                     result = "error: max steps reached for this task"
@@ -852,7 +983,10 @@ class QwenRealtimeController:
             await self._send_latest_frame(force_fresh=True)
             if gen != self._turn_gen or self._user_speaking or self._response_cancelled:
                 return
-            await self._send({"type": "response.create"})
+            response_req: dict[str, Any] = {"type": "response.create"}
+            if self._text_mode:
+                response_req["response"] = {"modalities": ["text"]}
+            await self._send(response_req)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -888,8 +1022,12 @@ class QwenRealtimeController:
                 self._notify_ready_event()
             await self._emit("error", code="qwen", message=(msg or code or "Qwen Realtime error")[:200])
         elif etype == "input_audio_buffer.speech_started":
+            if self._text_mode:
+                return
             await self._on_speech_started()
         elif etype == "input_audio_buffer.speech_stopped":
+            if self._text_mode:
+                return
             await self._on_speech_stopped()
         elif etype == "conversation.item.input_audio_transcription.delta":
             piece = str(ev.get("delta") or "")
@@ -903,6 +1041,7 @@ class QwenRealtimeController:
             self._user_transcript = []
             if text:
                 print(f"[QWEN] user: {text[:160]}", flush=True)
+                self._note_user_turn(text, "voice")
                 await self._emit("live.transcript", role="user", text=text, final=True)
                 if not self._task_open:
                     self._task_open = True
@@ -911,6 +1050,8 @@ class QwenRealtimeController:
         elif etype == "response.created":
             await self._on_response_created()
         elif etype == "response.audio.delta":
+            if self._text_mode:
+                return
             await self._on_audio_delta(ev)
         elif etype == "response.audio_transcript.delta":
             piece = str(ev.get("delta") or "")
@@ -930,6 +1071,13 @@ class QwenRealtimeController:
             piece = str(ev.get("delta") or "")
             if piece:
                 self._assistant_text.append(piece)
+                if self._text_mode:
+                    await self._emit(
+                        "live.transcript",
+                        role="assistant",
+                        text="".join(self._assistant_text).strip(),
+                        final=False,
+                    )
         elif etype == "response.done":
             await self._on_response_done(ev)
 
@@ -961,8 +1109,9 @@ class QwenRealtimeController:
         self._final_transcript = ""
         self._response_index += 1
         await self._stop_player()
-        self._player = QwenAudioPlayer()
-        self._player.start()
+        if not self._text_mode:
+            self._player = QwenAudioPlayer()
+            self._player.start()
         await self._set_label("Working", None)
 
     async def _on_audio_delta(self, ev: dict[str, Any]) -> None:
@@ -1017,6 +1166,8 @@ class QwenRealtimeController:
                     for part in item.get("content") or []:
                         if isinstance(part, dict) and part.get("transcript"):
                             parts.append(str(part["transcript"]))
+                        elif isinstance(part, dict) and part.get("text"):
+                            parts.append(str(part["text"]))
             transcript = "".join(parts).strip()
         if transcript and not cancelled:
             print(f"[QWEN] assistant: {transcript[:180]}", flush=True)
@@ -1024,6 +1175,8 @@ class QwenRealtimeController:
 
         calls = [it for it in output if isinstance(it, dict) and it.get("type") == "function_call"]
         if cancelled:
+            if self._text_mode:
+                await self._set_text_mode(False)
             return
         if calls:
             self._turn_gen += 1

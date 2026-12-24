@@ -512,7 +512,7 @@ class RealtimeSessionBridge:
             }
         )
 
-    async def submit_text(self, text: str) -> bool:
+    async def submit_text(self, text: str, *, text_only: bool = False) -> bool:
         goal = text.strip()
         if not goal:
             return False
@@ -528,7 +528,7 @@ class RealtimeSessionBridge:
             return False
 
         if self.provider == "qwen_realtime":
-            return await self._ensure_qwen().submit_text(goal)
+            return await self._ensure_qwen().submit_text(goal, text_only=text_only)
 
         await self.cancel_current(reason="superseded_by_new_input")
         self._reset_turn_state(reset_steps=True)

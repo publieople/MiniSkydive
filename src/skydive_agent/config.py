@@ -56,6 +56,11 @@ class LLMConfig:
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "your-vision-model"
     voice: str = ""  # Optional Qwen Realtime voice override (empty = server default)
+    turn_detection_type: str = "server_vad"  # server_vad | semantic_vad | semantic_vad_ec
+    turn_detection_threshold: float = 0.5
+    turn_detection_silence_ms: int = 1500
+    turn_detection_prefix_padding_ms: int = 500
+    semantic_vad_eagerness: str = "low"
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
@@ -260,6 +265,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.llm.model = v
     if v := (os.environ.get("SKYDIVE_LLM_VOICE") or os.environ.get("QWEN_VOICE")):
         cfg.llm.voice = v
+    if v := os.environ.get("SKYDIVE_QWEN_VAD_TYPE"):
+        cfg.llm.turn_detection_type = v
+    if v := os.environ.get("SKYDIVE_QWEN_VAD_THRESHOLD"):
+        cfg.llm.turn_detection_threshold = float(v)
+    if v := os.environ.get("SKYDIVE_QWEN_VAD_SILENCE_MS"):
+        cfg.llm.turn_detection_silence_ms = int(v)
+    if v := os.environ.get("SKYDIVE_QWEN_VAD_PREFIX_MS"):
+        cfg.llm.turn_detection_prefix_padding_ms = int(v)
     if v := (
         os.environ.get("DASHSCOPE_API_KEY")
         or os.environ.get("SKYDIVE_LLM_API_KEY")

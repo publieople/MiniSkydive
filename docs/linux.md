@@ -29,7 +29,14 @@ cd MiniSkydive
 
 ## Qwen Omni Realtime (default in this fork)
 
-`config.toml` defaults to `dialect = "qwen_realtime"` against Alibaba Cloud Bailian `wss://dashscope.aliyuncs.com/api-ws/v1/realtime` with `qwen3.8-omni-flash-realtime`: 16 kHz audio input, 24 kHz audio output, semantic-VAD barge-in, Chinese transcription, live screen frames, and `computer_*` tool calls.
+`config.toml` defaults to `dialect = "qwen_realtime"` against Alibaba Cloud Bailian `wss://dashscope.aliyuncs.com/api-ws/v1/realtime` with `qwen3.8-omni-flash-realtime`: 16 kHz audio input, 24 kHz audio output, VAD barge-in, Chinese transcription, live screen frames, and `computer_*` tool calls.
+
+Turn detection defaults to `server_vad` (`turn_detection_threshold = 0.5`, `turn_detection_silence_ms = 1500`, `turn_detection_prefix_padding_ms = 500`) so a single sentence is not split into two responses. You can switch to `semantic_vad` / `semantic_vad_ec` (with `semantic_vad_eagerness`) or override via `SKYDIVE_QWEN_VAD_TYPE`, `SKYDIVE_QWEN_VAD_THRESHOLD`, `SKYDIVE_QWEN_VAD_SILENCE_MS`, and `SKYDIVE_QWEN_VAD_PREFIX_MS`.
+
+Safety guards:
+- A read-only question (e.g. "list all my open windows") allows only one `computer_list_windows` call; clicking, typing, pressing keys, or opening apps is blocked.
+- Very short or ambiguous voice transcripts (≤3 characters) are blocked from calling any tool; the assistant asks you to repeat.
+- Repeating the same tool with the same arguments is blocked and stops the current task (`SKYDIVE_QWEN_MAX_STEPS`, default 10).
 
 ```bash
 cp .env.example .env.local
@@ -43,3 +50,15 @@ echo 'DASHSCOPE_API_KEY=sk-...' >> .env.local
 - **Keyboard input**: On Wayland, CJK text is pasted with `wl-copy` + `ydotoold`; short ASCII text falls back to `ydotool type`, then `wtype`. Make sure `ydotoold` is running (`systemctl --user enable --now ydotool.service`); `start_linux.sh` also tries to start the user service when the socket is missing.
 - **CJK UI fonts**: If the bundled Python Tk only exposes the legacy X11 `fixed` font, create a lightweight UI venv from system Python (with `python3-tk` installed): `uv venv --python /usr/bin/python3 .venv-ui && uv pip install --python .venv-ui/bin/python numpy pillow pydantic websockets sounddevice`. The start script prefers `.venv-ui/bin/python` when present.
 - Other dependencies: `grim` (screen-capture fallback), `wl-clipboard`, `libportaudio2`.
+
+## Noctalia bar widget and text input popup
+
+MiniSkydive can live entirely in the Noctalia bar instead of keeping a floating Tk window:
+
+1. Install the plugin with `./linux/install_noctalia_plugin.sh`. It generates `~/.local/share/noctalia/plugins/skydive/widget.luau` using the current repository path; make sure `linux/skydive-daemon.sh` and `linux/skydive_input.py` are executable.
+2. Enable `po/skydive` in Noctalia settings, add `skydive` to `bar.default.start` (for example between `tray` and `workspaces`), and keep `[widget.skydive]` with `type = "po/skydive:widget"`. Reload an already-enabled plugin with `noctalia msg plugins disable po/skydive && noctalia msg plugins enable po/skydive`.
+3. Clicking the bar pill with **left click** opens the top text-input popup (starting the headless backend first when it is offline). **Right click** stops the backend. In the popup, “麦克风：开/关” toggles live voice capture, “停止” cancels the current task, “× / Esc” closes the popup, and Enter or “发送” submits the typed instruction.
+4. The popup is a top-centered GTK4 layer-shell overlay built with `/usr/bin/python3` and `gtk4`, `python-gobject`, and `gtk4-layer-shell`. It stays above every workspace without entering niri's window layout, and re-executes itself with `LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so` when that library is not preloaded. A `Gtk.Application` ID keeps it single-instance.
+5. Typed instructions use a **text-only mode** on the same Qwen realtime session: the voice session normally uses `["text", "audio"]`; a typed request temporarily switches it to `["text"]`, skips VAD/audio output, keeps screen frames and `computer_*` tools working, then restores voice mode. This works without a microphone and supports Chinese input methods and clipboard paste (`wl-copy` + `Ctrl+V`).
+
+The headless backend is controlled with `./linux/skydive-daemon.sh {start|stop|restart|status}` (internally `linux/start_linux.sh --headless`). Its HTTP endpoints are `GET /v1/widget`, `POST /v1/live`, `POST /v1/input/submit`, and `GET /v1/input/stream` (SSE). Logs go to `runs/daemon.log` and `runs/brain.log`.

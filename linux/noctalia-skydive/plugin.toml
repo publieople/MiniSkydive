@@ -1,0 +1,13 @@
+id = "po/skydive"
+name = "MiniSkydive"
+version = "1.0.0"
+plugin_api = 43
+author = "po"
+license = "MIT"
+icon = "microphone"
+description = "MiniSkydive desktop assistant in the Noctalia bar. Left click opens the text input popup; right click stops the daemon."
+tags = ["bar", "assistant", "voice", "skydive", "utility"]
+
+[[widget]]
+id = "widget"
+entry = "widget.luau"

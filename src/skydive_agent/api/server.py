@@ -22,7 +22,7 @@ from typing import Any
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -89,6 +89,11 @@ class SessionManager:
 
     def unregister_app_session(self, session_id: str) -> None:
         self._app_sessions.pop(session_id, None)
+
+    def latest_app_session(self) -> SkydiveAppSession | None:
+        if not self._app_sessions:
+            return None
+        return next(reversed(self._app_sessions.values()))
 
     async def delete(self, session_id: str) -> bool:
         sid = _sanitize_session_id(session_id)
@@ -417,6 +422,94 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         await target.stop_current(reason="api_stop")
         return JSONResponse({"ok": True, "session_id": target.session_id, "status": target.status()})
 
+    async def widget_status(_req: Request) -> JSONResponse:
+        sess = sessions.latest_app_session()
+        if sess is None:
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "connected": False,
+                    "live": False,
+                    "label": "Offline",
+                    "detail": None,
+                    "busy": False,
+                    "state": "offline",
+                    "transcript": None,
+                    "transcripts": [],
+                }
+            )
+        snap = sess.widget_snapshot()
+        snap.update({"ok": True, "connected": True})
+        return JSONResponse(snap)
+
+    async def control_live(req: Request) -> JSONResponse:
+        body: dict[str, Any] = {}
+        try:
+            raw = await req.body()
+            if raw:
+                body = json.loads(raw)
+        except Exception:
+            body = {}
+        sess = sessions.latest_app_session()
+        if sess is None:
+            return JSONResponse({"ok": False, "connected": False, "error": "no active client"}, status_code=409)
+        on = body.get("on")
+        target_on = (not bool(sess.live_on)) if not isinstance(on, bool) else on
+        await sess.set_live(target_on)
+        snap = sess.widget_snapshot()
+        snap.update({"ok": True, "connected": True})
+        return JSONResponse(snap)
+
+    async def input_submit(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        sess = sessions.latest_app_session()
+        if sess is None:
+            return JSONResponse({"ok": False, "error": "no active client"}, status_code=409)
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return JSONResponse({"ok": False, "error": "missing non-empty text"}, status_code=400)
+        await sess._start_task(text, source="text")
+        return JSONResponse({"ok": True, "session_id": sess.session_id})
+
+    async def input_stop(_req: Request) -> JSONResponse:
+        sess = sessions.latest_app_session()
+        if sess is None:
+            return JSONResponse({"ok": False, "error": "no active client"}, status_code=409)
+        await sess.stop_input()
+        return JSONResponse({"ok": True, "session_id": sess.session_id})
+
+    async def input_stream(req: Request) -> Any:
+        sess = sessions.latest_app_session()
+        if sess is None:
+            return JSONResponse({"ok": False, "error": "no active client"}, status_code=409)
+
+        async def gen() -> Any:
+            queue = sess.subscribe_events()
+            snapshot = {"type": "input.snapshot", "session": sess.session_id, "data": sess.widget_snapshot()}
+            yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+            try:
+                while True:
+                    try:
+                        payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield f"data: {payload}\n\n"
+                    except TimeoutError:
+                        yield ": ping\n\n"
+            except asyncio.CancelledError:
+                raise
+            finally:
+                sess.unsubscribe_events(queue)
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     async def stream_ws(ws: WebSocket) -> None:
         await ws.accept()
         target = sessions.get(_extract_session_id(ws))
@@ -611,6 +704,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/input/text", input_text, methods=["POST"]),
             Route("/v1/input/audio", input_audio, methods=["POST"]),
             Route("/v1/control/stop", control_stop, methods=["POST"]),
+            Route("/v1/live", control_live, methods=["POST"]),
+            Route("/v1/widget", widget_status, methods=["GET"]),
+            Route("/v1/input/submit", input_submit, methods=["POST"]),
+            Route("/v1/input/stop", input_stop, methods=["POST"]),
+            Route("/v1/input/stream", input_stream, methods=["GET"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
         ],

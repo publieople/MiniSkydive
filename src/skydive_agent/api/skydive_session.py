@@ -546,6 +546,8 @@ class SkydiveAppSession:
         self.status_label: str = "Listening"
         self.status_detail: str | None = None
         self.client_state: dict[str, Any] = {}
+        self.recent_transcripts: list[dict[str, Any]] = []
+        self._external_subscribers: set[asyncio.Queue[str]] = set()
 
         self.live_on: bool = True
         self._ptt_audio = bytearray()
@@ -786,6 +788,20 @@ class SkydiveAppSession:
             self._fresh_frame_futures.pop(req_id, None)
 
     async def emit(self, kind: str, **data: Any) -> None:
+        if kind == "live.transcript":
+            text = str(data.get("text") or "").strip()
+            if text:
+                item = {
+                    "role": str(data.get("role") or "user"),
+                    "text": text,
+                    "final": bool(data.get("final", True)),
+                    "at": time.time(),
+                }
+                if self.recent_transcripts and self.recent_transcripts[-1]["role"] == item["role"]:
+                    self.recent_transcripts[-1] = item
+                else:
+                    self.recent_transcripts.append(item)
+                del self.recent_transcripts[:-6]
         if kind == "ink.draw":
             is_draw = data.get("shape") != "clear"
             self._has_emitted_ink = is_draw
@@ -803,8 +819,31 @@ class SkydiveAppSession:
             },
             allow_nan=False,
         )
+        for queue in list(self._external_subscribers):
+            try:
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait(payload)
+            except Exception:
+                self._external_subscribers.discard(queue)
         async with self._send_lock:
             await self.ws.send_text(payload)
+
+    def subscribe_events(self) -> asyncio.Queue[str]:
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=200)
+        self._external_subscribers.add(queue)
+        return queue
+
+    def unsubscribe_events(self, queue: asyncio.Queue[str]) -> None:
+        self._external_subscribers.discard(queue)
+
+    async def stop_input(self) -> None:
+        if self._realtime is not None:
+            await self._realtime.cancel_current(reason="input_stop")
+        if self.runtime._state != "idle":
+            await self.runtime.stop_current(reason="input_stop")
+        await self._close_active_tasks("stopped", outcome="cancelled", reason="input_stop")
+        await self.set_label("Listening" if self.live_on else "Idle")
 
     async def set_label(self, label: str, detail: str | None = None) -> None:
         if label != self.status_label or detail != self.status_detail:
@@ -814,6 +853,23 @@ class SkydiveAppSession:
             if detail:
                 d["detail"] = detail
             await self.emit("computer.label.updated", **d)
+
+    async def set_live(self, on: bool) -> None:
+        await self.handle_json(json.dumps({"type": "live.start" if on else "live.stop", "data": {}}))
+
+    def widget_snapshot(self) -> dict[str, Any]:
+        recent = self.recent_transcripts[-1] if self.recent_transcripts else None
+        return {
+            "session_id": self.session_id,
+            "live": bool(self.live_on),
+            "label": self.status_label,
+            "detail": self.status_detail,
+            "state": self.runtime._state,
+            "busy": self.runtime._state != "idle",
+            "provider": f"{self.runtime.cfg.llm.dialect}:{self.runtime.cfg.llm.model}",
+            "transcript": recent,
+            "transcripts": list(self.recent_transcripts),
+        }
 
     async def request_cmd(self, cmd_id: str, item: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any] | None:
         loop = asyncio.get_running_loop()
@@ -1433,6 +1489,11 @@ class SkydiveAppSession:
         # Idle proactive screen watch: keep quiet unless Live is ON and change exceeds idle threshold.
         if not ag.proactive_screen_watch or not self.live_on or self._watch_paused_by_escape:
             return
+        # Realtime providers (Qwen Realtime etc.) already receive a continuous frame stream
+        # through the bridge and drive turns themselves; the HTTP fast-action watcher only
+        # works with HTTP VLM dialects and would spam 500s against a WebSocket base_url.
+        if self._realtime_active():
+            return
         # Adaptive idle backoff: stay at full 0.6s/3% responsiveness whenever user recently spoke/typed
         # or live narration is active (`_consecutive_watch_noops < 3`). After repeated idle `noop`s during
         # normal browsing, throttle and then switch to silent zero-LLM HistoryStore archiving so context
@@ -1575,7 +1636,7 @@ class SkydiveAppSession:
 
     async def _submit_realtime_text_safe(self, bridge: RealtimeSessionBridge, goal: str) -> None:
         try:
-            await bridge.submit_text(goal)
+            await bridge.submit_text(goal, text_only=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

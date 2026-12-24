@@ -15,6 +15,11 @@ base_url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 model = "qwen3.8-omni-flash-realtime"
 api_key_env = "DASHSCOPE_API_KEY"
 # voice = ""  # optional Qwen Realtime voice override
+turn_detection_type = "server_vad"  # server_vad | semantic_vad | semantic_vad_ec
+turn_detection_threshold = 0.5  # lower = more sensitive ([-1.0, 1.0])
+turn_detection_silence_ms = 1500
+turn_detection_prefix_padding_ms = 500
+semantic_vad_eagerness = "low"  # only used with semantic_vad*
 timeout_s = 60.0
 action_max_tokens = 768
 reflect_max_tokens = 6144
