@@ -33,10 +33,17 @@ cd MiniSkydive
 
 默认语音检测使用更稳的 `server_vad`（`turn_detection_threshold = 0.5`、`turn_detection_silence_ms = 1500`、`turn_detection_prefix_padding_ms = 500`），避免把一句话拆成两次响应；可改成 `semantic_vad` / `semantic_vad_ec`（用 `semantic_vad_eagerness` 调整）或通过环境变量 `SKYDIVE_QWEN_VAD_TYPE`、`SKYDIVE_QWEN_VAD_THRESHOLD`、`SKYDIVE_QWEN_VAD_SILENCE_MS`、`SKYDIVE_QWEN_VAD_PREFIX_MS` 覆盖。
 
-安全护栏：
-- 只是“询问/查看”（如“列出我打开的所有窗口”）时，只允许调用一次 `computer_list_windows`，禁止点击、打字、按键或打开应用。
+工具与 P0 鲁棒性（详见 `tests/test_qwen_p0.py`）：
+- **小字放大 `computer_zoom`**：模型可把当前截图的一块区域（0..1000 归一化矩形）放大成高清局部图再看；之后点击/拖拽/滚动坐标全部相对放大图，控制器自动换算回全屏真实坐标；每次任务最多 3 次，任何实际操作或新截图都会恢复全屏视角。`computer_zoom` 是只读工具，不改变屏幕。
+- **动作后验证 `observed_change`**：每个会改变界面的动作（含 `activate_window`、`open_url`）执行后会抓一张新帧并比较焦点窗口；工具结果附带 `observed_change: yes/no/unknown`、`changed_ratio` 和 `active_window_title`。返回 `no` 时会提示模型重新观察、不要原样重试。
+- **去重与旧计划作废**：重复调用签名包含“工具+参数+当前画面指纹+焦点窗口+缩放状态”，画面变了才允许相同点击；同一响应里一次操作（含 zoom）之后排队的旧动作会被取消并要求基于新截图重新规划；连续多次无进展的只读观察/等待会被锁定，直接总结。
+- **完成门禁**：如果用户要求的是操作类任务，但模型还没执行任何操作，或最后动作没有观察到变化，会在结束时插入一次系统检查提醒；仍无证据就标记为 `unverified`（UI 提示“未验证完成”），不静默宣称成功。
+- **语音轮次（由控制器判断）**：会话 `turn_detection` 使用 `create_response=false` / `interrupt_response=false`，控制器根据转写自己决定。助手说话或任务中，短确认词（嗯、好的、继续、OK 等）不会打断；部分转写一旦确认不是确认词（或检测到“停/暂停/取消”等停止词）立即取消当前响应并停播；较长语音 0.65 秒仍未结束时也会打断，避免等完整 VAD 静音。
+- 只是“询问/查看”（如“列出我打开的所有窗口”）时，只允许调用一次 `computer_list_windows`（`computer_zoom` 只读可用），禁止点击、打字、按键或打开应用。
 - 语音转写过短或含糊（≤3 个字）时禁止调用工具，助手会先请用户重说。
-- 同一工具同一参数重复调用会被阻止并立即停止当前任务（`SKYDIVE_QWEN_MAX_STEPS` 默认 10）。
+- 同一工具同一参数在当前画面下重复调用会被阻止并立即停止当前任务（`SKYDIVE_QWEN_MAX_STEPS` 默认 10）。
+
+回归测试：`PYTHONPATH=src .venv/bin/python -m unittest tests.test_qwen_p0 -v`。
 
 ```bash
 cp .env.example .env.local

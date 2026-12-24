@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -23,7 +24,7 @@ import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from ..config import LLMConfig, sanitize_ascii_field, sanitize_api_token
 from ..types import ActionCommand, ActionResult, ScreenFrame
@@ -33,6 +34,8 @@ QWEN_DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 QWEN_OUTPUT_RATE = 24000
 QWEN_INPUT_RATE = 16000
 QS_MAX_IMAGE_BYTES = 170_000  # keep base64 payload comfortably under the 256 KB wire cap
+QS_MAX_ZOOM_PER_TASK = 3
+QS_MIN_ZOOM_SPAN = 40
 
 _QWEN_DIALECTS = {
     "qwen_realtime",
@@ -125,14 +128,48 @@ def build_qwen_system_prompt() -> str:
         "必须确认焦点窗口就是用户指定的目标；无法确认就先问用户，绝不能把文字或回车发到聊天窗口。\n"
         "9. 如果用户的话很短、含糊或转写不完整（例如只有一两个词），不要调用任何工具，先用语音请用户重说或确认意图；"
         "绝不要用 computer_type 把用户的话打进任何窗口来“查询”。\n"
-        "10. 不要重复调用同一个工具，也不要用 computer_wait 反复等待；工具结果已经足够回答就立即回答，"
-        "同一动作失败最多重试一次。\n\n"
+        "10. 不要重复执行同一个会改变界面的操作（相同点击、输入或打开网址），同一动作失败最多重试一次；"
+        "等页面加载时可以正常使用 computer_wait 和 computer_list_windows 观察状态，但工具结果已经足够回答就立即回答。\n"
+        "11. 如果用户的目标包含多个步骤（如“然后/接着/并/找到……再打开……”），每一步工具结果返回后必须继续"
+        "调用下一个工具，直到全部完成，不能用“我接着……/下一步……”这类纯文字结束任务。工具结果中的 "
+        "active_window_title 是浏览器当前页面标题：如果显示 Page not found、404、找不到或页面与目标不符，"
+        "说明地址或操作有误，要根据窗口标题或搜索重新找到正确地址再试，不能当作成功。用户说“我的 GitHub/"
+        "个人主页/博客”但你不知道准确用户名或地址时，不要凭空猜用户名，先用浏览器搜索或查看已登录页面找到正确地址。\n\n"
+        "12. 小字、图标或小按钮看不清、点不准时，先用 computer_zoom(x, y, width, height) 放大那一小块："
+        "矩形坐标相对你当前看到的截图（0..1000），放大后会给你一张高分辨率局部图；"
+        "之后的点击、拖拽、滚动坐标都相对这张放大图（仍是 0..1000），系统会自动换算回真实屏幕。"
+        "每次任务最多放大 3 次；任何操作执行后都会自动恢复全屏截图，需要时再重新放大。"
+        "不要把放大后的坐标当成全屏坐标直接使用。\n"
+        "13. 每个动作的工具结果里都有 observed_change（yes/no/unknown）。如果返回 no，"
+        "说明操作后画面和焦点窗口都没有变化：先重新看最新截图或 computer_zoom 检查，不要原样重试。"
+        "多步任务还没全部完成时不能结束回答；没有把握时如实说明尚未完成，不要说已经完成。\n\n"
         "安全：删除文件、发送消息、支付、修改系统设置、关闭有未保存内容的窗口等高风险操作，必须先口头向用户确认；"
         "绝不替用户输入密码、验证码或访问凭据。"
     )
 
 
 QWEN_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "computer_zoom",
+            "description": (
+                "只读放大当前截图的一块区域，返回高分辨率局部图；不点击、不改变屏幕。"
+                "矩形使用相对当前截图的 0..1000 归一化坐标；放大后下一次工具调用的坐标都相对放大图，"
+                "系统会自动换算。每次任务最多 3 次。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "description": "矩形左上角 x，0..1000"},
+                    "y": {"type": "integer", "description": "矩形左上角 y，0..1000"},
+                    "width": {"type": "integer", "description": "矩形宽度（0..1000），至少 40"},
+                    "height": {"type": "integer", "description": "矩形高度（0..1000），至少 40"},
+                },
+                "required": ["x", "y", "width", "height"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -271,8 +308,10 @@ def build_qwen_session_update(cfg: LLMConfig) -> dict[str, Any]:
     vad_type = sanitize_ascii_field(getattr(cfg, "turn_detection_type", "") or "") or "server_vad"
     turn_detection: dict[str, Any] = {
         "type": vad_type,
-        "create_response": True,
-        "interrupt_response": True,
+        # Turn-taking is decided by QwenRealtimeController so it can ignore
+        # short acknowledgements and short-circuit stop words before cancelling.
+        "create_response": False,
+        "interrupt_response": False,
         "threshold": float(getattr(cfg, "turn_detection_threshold", 0.5)),
         "silence_duration_ms": int(getattr(cfg, "turn_detection_silence_ms", 1500)),
         "prefix_padding_ms": int(getattr(cfg, "turn_detection_prefix_padding_ms", 500)),
@@ -455,6 +494,160 @@ def _activate_linux_window(window_id: Any) -> str:
     return "error: activate_window currently requires niri"
 
 
+def _browser_active_title() -> str:
+    """Return the focused browser window title, or the first browser title found."""
+    niri = shutil.which("niri")
+    if not niri:
+        return ""
+    try:
+        out = subprocess.check_output(
+            [niri, "msg", "--json", "windows"], timeout=2.5, stderr=subprocess.DEVNULL
+        )
+        wins = json.loads(out)
+    except Exception:  # noqa: BLE001
+        return ""
+    browser_titles: list[str] = []
+    for w in wins if isinstance(wins, list) else []:
+        if not isinstance(w, dict):
+            continue
+        app = str(w.get("app_id") or "").lower()
+        if "chrome" not in app and "chromium" not in app and "firefox" not in app:
+            continue
+        title = str(w.get("title") or "").strip()
+        if not title:
+            continue
+        if w.get("is_focused"):
+            return title[:160]
+        browser_titles.append(title[:160])
+    return browser_titles[0] if browser_titles else ""
+
+
+_ACK_WORDS = {
+    "嗯", "嗯嗯", "恩", "哦", "噢", "喔", "好", "好的", "好滴", "好嘞", "行", "行吧",
+    "可以", "对", "对的", "是", "是的", "继续", "好继续", "没事", "没问题", "行行",
+    "ok", "okay", "yes", "yeah", "yep", "sure", "uh", "hmm", "嗯好", "那好", "那就好",
+}
+def _normalize_short_utterance(text: str) -> str:
+    return re.sub(r"[\s，。！？、,.!?~～…:：;；\"'“”‘’()（）]+", "", text or "").lower()
+
+
+def _is_ack_word(text: str) -> bool:
+    cleaned = _normalize_short_utterance(text)
+    return bool(cleaned) and (cleaned in _ACK_WORDS or cleaned in {"嗯", "哦", "好", "行", "对", "是"})
+
+
+def _is_ack_prefix(text: str) -> bool:
+    cleaned = _normalize_short_utterance(text)
+    if not cleaned:
+        return False
+    return any(word.startswith(cleaned) for word in _ACK_WORDS)
+
+
+def _has_stop_word(text: str) -> bool:
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return False
+    normalized = _normalize_short_utterance(cleaned)
+    tokens = (
+        "停止", "停下", "停一下", "暂停", "取消", "住手", "别做了", "不用了", "不要了", "算了",
+        "停", "stop", "cancel", "pause",
+    )
+    return any(token in normalized for token in tokens)
+
+
+def _window_snapshot() -> dict[str, Any]:
+    """Small focused-window snapshot used to verify actions changed something."""
+    niri = shutil.which("niri")
+    if not niri:
+        return {}
+    try:
+        out = subprocess.check_output(
+            [niri, "msg", "--json", "windows"], timeout=1.5, stderr=subprocess.DEVNULL
+        )
+        wins = json.loads(out)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(wins, list):
+        return {}
+    focused = next((w for w in wins if isinstance(w, dict) and w.get("is_focused")), None)
+    return {
+        "focused_id": focused.get("id") if focused else None,
+        "focused_title": str(focused.get("title") or "")[:120] if focused else "",
+        "focused_app": str(focused.get("app_id") or "") if focused else "",
+        "count": len(wins),
+    }
+
+
+def _decode_frame_thumb(frame: ScreenFrame | None, size: tuple[int, int] = (160, 100)) -> Image.Image | None:
+    if frame is None or not frame.jpeg_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
+            rgb = im.convert("RGB")
+            resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+            return rgb.resize(size, resample)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _frame_fingerprint(frame: ScreenFrame | None) -> str:
+    """Coarse, JPEG-noise-resistant visual fingerprint for duplicate-action detection."""
+    thumb = _decode_frame_thumb(frame, (64, 40))
+    if thumb is None:
+        return ""
+    gray = thumb.convert("L").tobytes()
+    quantized = bytes((p >> 3) for p in gray)
+    return hashlib.sha1(quantized).hexdigest()[:16]
+
+
+def _compare_frames(before: ScreenFrame | None, after: ScreenFrame | None) -> tuple[bool | None, dict[str, float]]:
+    a = _decode_frame_thumb(before)
+    b = _decode_frame_thumb(after)
+    if a is None or b is None:
+        return None, {}
+    diff = ImageChops.difference(a, b)
+    r, g, bl = diff.split()
+    peak = ImageChops.lighter(ImageChops.lighter(r, g), bl)
+    mask = peak.point(lambda p: 255 if p > 12 else 0)
+    hist = mask.histogram()
+    pixels = max(1, a.width * a.height)
+    changed_ratio = hist[255] / pixels
+    mean_abs = sum(ImageStat.Stat(diff).mean) / 3.0
+    changed = changed_ratio > 0.0004 or mean_abs > 0.25
+    return changed, {"changed_ratio": round(changed_ratio, 4), "mean_abs_diff": round(mean_abs, 2)}
+
+
+def _make_zoom_frame(base_frame: ScreenFrame, rect_px: tuple[int, int, int, int]) -> ScreenFrame | None:
+    left, top, width, height = rect_px
+    try:
+        with Image.open(io.BytesIO(base_frame.jpeg_bytes)) as im:
+            rgb = im.convert("RGB")
+            crop_w = min(rgb.width - left, width)
+            crop_h = min(rgb.height - top, height)
+            if crop_w <= 4 or crop_h <= 4:
+                return None
+            cropped = rgb.crop((left, top, left + crop_w, top + crop_h))
+            target_w = min(1536, max(1024, crop_w * 2))
+            scale = target_w / crop_w
+            target_h = max(64, int(round(crop_h * scale)))
+            # Cap the long edge so huge panoramic crops stay compact.
+            if target_h > 1536:
+                shrink = 1536 / target_h
+                target_w = max(64, int(round(target_w * shrink)))
+                target_h = 1536
+            up = cropped.resize((target_w, target_h), getattr(getattr(Image, "Resampling", Image), "LANCZOS"))
+            buf = io.BytesIO()
+            up.save(buf, format="JPEG", quality=86, optimize=True)
+            return ScreenFrame(
+                jpeg_bytes=buf.getvalue(),
+                width=target_w,
+                height=target_h,
+                seq=base_frame.seq + 1,
+            )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class QwenRealtimeController:
     """Protocol/session controller for Qwen Omni Realtime behind `RealtimeSessionBridge`."""
 
@@ -518,6 +711,21 @@ class QwenRealtimeController:
         self._ambiguous_voice = False
         self._tool_call_counts: dict[str, int] = {}
         self._tool_locked = False
+        self._zoom_base_frame: ScreenFrame | None = None
+        self._zoom_rect_px: tuple[int, int, int, int] | None = None
+        self._zoom_count = 0
+        self._mutating_actions = 0
+        self._no_change_streak = 0
+        self._last_action_change: bool | None = None
+        self._action_evidence: list[dict[str, Any]] = []
+        self._completion_nudges = 0
+        self._observation_streak = 0
+        self._speech_started_at: float | None = None
+        self._busy_at_speech_start = False
+        self._speech_grace_task: asyncio.Task[Any] | None = None
+        self._speech_preempted = False
+        self._stop_word_handled = False
+        self._utterance_is_ack = False
         self._player: QwenAudioPlayer | None = None
         self._tool_task: asyncio.Task[Any] | None = None
         self._user_transcript: list[str] = []
@@ -550,6 +758,20 @@ class QwenRealtimeController:
         self._final_transcript = ""
         self._tool_call_counts = {}
         self._tool_locked = False
+        self._clear_zoom()
+        self._zoom_count = 0
+        self._mutating_actions = 0
+        self._no_change_streak = 0
+        self._last_action_change = None
+        self._action_evidence = []
+        self._completion_nudges = 0
+        self._observation_streak = 0
+        self._speech_started_at = None
+        self._busy_at_speech_start = False
+        self._speech_preempted = False
+        self._stop_word_handled = False
+        self._utterance_is_ack = False
+        self._cancel_speech_grace()
         self.last_ttft_ms = None
         self._turn_t0 = 0.0
         self._speech_stopped_at = None
@@ -671,6 +893,7 @@ class QwenRealtimeController:
         return ok
 
     async def _send_latest_frame(self, *, force_fresh: bool = False) -> bool:
+        self._clear_zoom()
         frame = self._get_latest_frame()
         if force_fresh:
             try:
@@ -685,6 +908,9 @@ class QwenRealtimeController:
     async def push_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         if frame is None or not self.ready or not self._audio_primed:
             return
+        # Keep the model's zoomed view stable until its next explicit action.
+        if self._zoom_rect_px is not None:
+            return
         now = time.monotonic()
         if self._user_speaking:
             min_interval = 0.9
@@ -697,6 +923,16 @@ class QwenRealtimeController:
         await self._send_frame_now(frame)
 
     # ------------------------------------------------------------------ turns and tasks
+    def _clear_zoom(self) -> None:
+        self._zoom_base_frame = None
+        self._zoom_rect_px = None
+
+    def _cancel_speech_grace(self) -> None:
+        task = self._speech_grace_task
+        self._speech_grace_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
     def _is_playing(self) -> bool:
         return self._player is not None and self._player.is_playing()
 
@@ -727,6 +963,8 @@ class QwenRealtimeController:
 
     async def cancel_current(self, reason: str = "user_stop") -> None:
         self._turn_gen += 1
+        self._cancel_speech_grace()
+        self._clear_zoom()
         self._response_cancelled = True
         if self._response_active:
             await self._send({"type": "response.cancel"})
@@ -799,6 +1037,14 @@ class QwenRealtimeController:
         "activate_window",
         "wait",
     }
+    _ACTION_REQUEST_RE = re.compile(
+        r"(?:打开|点击|点一下|点开|右键|左键|双击|输入|打字|搜索|查找|找到|发送|提交|按一下|按下|跳转|访问|"
+        r"拖拽|拖动|滚动|关闭|切换到|运行|执行|启动|下载|上传|新建|创建|修改|调整|播放|最大化|最小化|"
+        r"全屏|转发|转给|发给|发到|登录|填写|粘贴|复制|保存|删除|open|click|type|"
+        r"search|find|send|submit|scroll|drag|launch|visit|go\s*to|press|switch)",
+        re.IGNORECASE,
+    )
+    _INFO_QUESTION_RE = re.compile(r"(?:怎么|如何|为什么|为啥|是什么|什么意思|请问)")
 
     def _note_user_turn(self, text: str, source: str) -> None:
         """记住用户本轮的话并重置安全护栏状态。"""
@@ -807,6 +1053,14 @@ class QwenRealtimeController:
         self._last_user_source = source
         self._tool_call_counts = {}
         self._tool_locked = False
+        self._clear_zoom()
+        self._zoom_count = 0
+        self._mutating_actions = 0
+        self._no_change_streak = 0
+        self._last_action_change = None
+        self._action_evidence = []
+        self._completion_nudges = 0
+        self._observation_streak = 0
         self._readonly_request = bool(self._READONLY_RE.search(cleaned))
         compact = re.sub(r"[\s，。！？、,.!?~～…:：;；\"'“”‘’()（）]+", "", cleaned)
         self._ambiguous_voice = source == "voice" and len(compact) <= 3
@@ -876,42 +1130,254 @@ class QwenRealtimeController:
             return None
         return None
 
+    def _zoom_frame_dims(self, frame: ScreenFrame) -> tuple[int, int]:
+        try:
+            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
+                return im.width, im.height
+        except Exception:  # noqa: BLE001
+            return max(1, frame.width), max(1, frame.height)
+
+    def _unzoom_args(self, raw: str, args: dict[str, Any]) -> tuple[dict[str, Any], ScreenFrame | None]:
+        """Map coordinates relative to the active zoom view back to the full base frame."""
+        if self._zoom_rect_px is None or self._zoom_base_frame is None:
+            return args, None
+        if raw in ("click", "double_click", "right_click"):
+            coord_keys = ("x", "y")
+        elif raw == "drag":
+            coord_keys = ("start_x", "start_y", "end_x", "end_y")
+        elif raw == "scroll":
+            coord_keys = ("x", "y")
+            args = dict(args)
+            args.setdefault("x", 500)
+            args.setdefault("y", 500)
+        else:
+            return args, None
+        left, top, cw, ch = self._zoom_rect_px
+        base_w, base_h = self._zoom_frame_dims(self._zoom_base_frame)
+        out = dict(args)
+        spans = {"x": (left, cw, base_w), "y": (top, ch, base_h)}
+        axis_for = {
+            "x": "x", "y": "y", "start_x": "x", "start_y": "y", "end_x": "x", "end_y": "y",
+        }
+        for key in coord_keys:
+            if key not in out:
+                continue
+            try:
+                val = float(out[key])
+            except (TypeError, ValueError):
+                continue
+            axis = axis_for[key]
+            offset, span, extent = spans[axis]
+            clamped = max(0.0, min(1000.0, val))
+            px = offset + (clamped / 1000.0) * span
+            out[key] = round(px / max(1, extent) * 1000.0, 2)
+        return out, self._zoom_base_frame
+
+    async def _execute_zoom(self, args: dict[str, Any]) -> str:
+        if self._zoom_count >= QS_MAX_ZOOM_PER_TASK:
+            return f"error: zoom limit reached ({QS_MAX_ZOOM_PER_TASK} per task); use the latest screenshot"
+        try:
+            x = float(args.get("x", 0))
+            y = float(args.get("y", 0))
+            w = float(args.get("width", args.get("w", 0)))
+            h = float(args.get("height", args.get("h", 0)))
+        except (TypeError, ValueError):
+            return "error: zoom requires numeric x, y, width, height in 0..1000"
+        x = max(0.0, min(1000.0, x))
+        y = max(0.0, min(1000.0, y))
+        w = max(float(QS_MIN_ZOOM_SPAN), min(1000.0 - x, w))
+        h = max(float(QS_MIN_ZOOM_SPAN), min(1000.0 - y, h))
+        if w < QS_MIN_ZOOM_SPAN or h < QS_MIN_ZOOM_SPAN:
+            return "error: zoom rectangle too small or outside 0..1000"
+        base_frame = self._zoom_base_frame or self._get_latest_frame()
+        if base_frame is None:
+            return "error: no current screenshot to zoom"
+        base_w, base_h = self._zoom_frame_dims(base_frame)
+        if self._zoom_rect_px is not None:
+            old_left, old_top, old_w, old_h = self._zoom_rect_px
+            left = old_left + (x / 1000.0) * old_w
+            top = old_top + (y / 1000.0) * old_h
+            cw = (w / 1000.0) * old_w
+            ch = (h / 1000.0) * old_h
+        else:
+            left = (x / 1000.0) * base_w
+            top = (y / 1000.0) * base_h
+            cw = (w / 1000.0) * base_w
+            ch = (h / 1000.0) * base_h
+        rect_px = (
+            max(0, min(base_w - 5, int(round(left)))),
+            max(0, min(base_h - 5, int(round(top)))),
+            max(5, min(base_w, int(round(cw)))),
+            max(5, min(base_h, int(round(ch)))),
+        )
+        zoom_frame = _make_zoom_frame(base_frame, rect_px)
+        if zoom_frame is None:
+            return "error: could not crop/zoom the current screenshot"
+        ok = await self._send_frame_now(zoom_frame)
+        if not ok:
+            return "error: failed to send zoomed view to model"
+        self._zoom_base_frame = base_frame
+        self._zoom_rect_px = rect_px
+        self._zoom_count += 1
+        left, top, cw, ch = rect_px
+        norm_rect = [
+            round(left / base_w * 1000, 1),
+            round(top / base_h * 1000, 1),
+            round(cw / base_w * 1000, 1),
+            round(ch / base_h * 1000, 1),
+        ]
+        print(
+            f"[QWEN] zoom {self._zoom_count}/{QS_MAX_ZOOM_PER_TASK} rect_px={rect_px} full={norm_rect}",
+            flush=True,
+        )
+        return (
+            f"ok: zoomed view active ({self._zoom_count}/{QS_MAX_ZOOM_PER_TASK}); "
+            f"full_screen_rect_0_1000={norm_rect}; 后续坐标相对放大后的截图 0..1000，系统会自动换算。"
+        )
+
+    async def _verify_after_action(
+        self,
+        before_frame: ScreenFrame | None,
+        before_ws: dict[str, Any],
+        *,
+        settle_s: float = 0.22,
+    ) -> str:
+        if settle_s > 0:
+            await asyncio.sleep(settle_s)
+        after_ws = await asyncio.to_thread(_window_snapshot)
+        latest = self._get_latest_frame()
+        seq = max(before_frame.seq if before_frame is not None else 0, latest.seq if latest is not None else 0) + 1
+        fresh: ScreenFrame | None = None
+        try:
+            fresh = await self._capture_fresh(seq)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[QWEN] verification fresh frame failed: {exc}", flush=True)
+        after_frame = fresh
+        if after_frame is None:
+            latest2 = self._get_latest_frame()
+            if latest2 is not None and before_frame is not None and latest2.seq > before_frame.seq:
+                after_frame = latest2
+        frame_changed: bool | None = None
+        metrics: dict[str, float] = {}
+        if before_frame is not None and after_frame is not None:
+            frame_changed, metrics = _compare_frames(before_frame, after_frame)
+        ws_changed = bool(before_ws) and before_ws != after_ws
+        if frame_changed is True or ws_changed:
+            observed: bool | None = True
+        elif frame_changed is False and not ws_changed:
+            observed = False
+        else:
+            observed = None
+        self._last_action_change = observed
+        if observed is False:
+            self._no_change_streak += 1
+        elif observed is True:
+            self._no_change_streak = 0
+            self._completion_nudges = 0
+        self._action_evidence.append(
+            {
+                "frame_changed": frame_changed,
+                "window_changed": ws_changed,
+                "observed_change": observed,
+                **metrics,
+            }
+        )
+        parts = [f"observed_change: {'yes' if observed is True else 'no' if observed is False else 'unknown'}"]
+        if metrics:
+            parts.append(f"changed_ratio: {metrics.get('changed_ratio')}")
+        if after_ws.get("focused_title"):
+            parts.append(f"active_window_title: {after_ws['focused_title']}")
+        if observed is False:
+            parts.append(
+                "warning: 操作后画面和焦点窗口没有变化；请重新观察当前截图或先 computer_zoom，"
+                "不要原样重试同一操作。"
+            )
+        return "; ".join(parts)
+
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> str:
         raw = name[len("computer_"):] if name.startswith("computer_") else name
         if self._tool_locked:
             return "error: 工具调用已锁定；请停止操作并简短告诉用户。"
         if self._ambiguous_voice:
             return "error: 用户的话过短或不清晰，禁止调用任何工具；请先用语音请用户重说或确认意图。"
+        if raw == "zoom":
+            return await self._execute_zoom(args)
         if self._readonly_request and raw in self._MUTATING_TOOLS:
             return (
                 "error: 当前是只读查看请求，只能使用 computer_list_windows；"
                 "禁止点击、输入、按键或等待，请直接用已有信息回答。"
             )
+        self._last_action_change = None
         try:
             if raw == "list_windows":
                 return await asyncio.to_thread(_list_linux_windows)
             if raw == "activate_window":
                 if args.get("window_id") is None:
                     return "error: missing window_id"
+                before_frame = self._get_latest_frame()
+                before_ws = await asyncio.to_thread(_window_snapshot)
                 out = await asyncio.to_thread(_activate_linux_window, args.get("window_id"))
                 if out.startswith("error:"):
+                    self._last_action_change = False
                     return out
-                await asyncio.sleep(0.45)
-                return out
+                self._clear_zoom()
+                verify = await self._verify_after_action(before_frame, before_ws, settle_s=0.35)
+                return f"{out}; {verify}"
             if raw == "wait":
                 seconds = max(0.1, min(5.0, float(args.get("seconds", 0.5))))
                 await asyncio.sleep(seconds)
+                self._clear_zoom()
                 return f"waited {seconds:g}s"
             cmd = self._build_action_command(name, args)
             if cmd is None:
+                self._last_action_change = False
                 return f"error: invalid arguments for {name}"
             frame = self._get_latest_frame()
-            mapped = self._convert_cmd(cmd, frame, self._get_coord_space())
-            res = await self._execute_action(mapped, frame)
+            action_args, zoom_base = self._unzoom_args(raw, args)
+            if zoom_base is not None:
+                cmd = self._build_action_command(name, action_args)
+                if cmd is None:
+                    self._last_action_change = False
+                    return f"error: invalid arguments for {name}"
+                action_frame: ScreenFrame | None = zoom_base
+            else:
+                action_frame = frame
+            before_frame = action_frame if action_frame is not None else frame
+            before_ws = await asyncio.to_thread(_window_snapshot)
+            mapped = self._convert_cmd(cmd, action_frame, self._get_coord_space())
+            res = await self._execute_action(mapped, action_frame)
             if not res.ok:
+                self._last_action_change = False
+                self._clear_zoom()
                 return f"error: {res.error or 'action failed'}"
-            return f"ok: {cmd.verb} {json.dumps(cmd.args, ensure_ascii=False)}"
+            result = f"ok: {cmd.verb} {json.dumps(cmd.args, ensure_ascii=False)}"
+            self._clear_zoom()
+            if cmd.verb == "open_url":
+                title = ""
+                for _ in range(10):
+                    await asyncio.sleep(0.3)
+                    title = await asyncio.to_thread(_browser_active_title)
+                    if title and title not in ("无标题 - Google Chrome", "Google Chrome"):
+                        break
+                if title:
+                    result += f"; active_window_title: {title}"
+                    lowered = title.lower()
+                    if "page not found" in lowered or "404" in lowered:
+                        self._last_action_change = False
+                        return (
+                            f"error: open_url landed on a 404 page ({title}); "
+                            "the URL or username is wrong, find the correct one instead of continuing"
+                        )
+            verify = await self._verify_after_action(
+                before_frame,
+                before_ws,
+                settle_s=0.05 if cmd.verb == "open_url" else 0.22,
+            )
+            result += "; " + verify
+            return result
         except Exception as exc:  # noqa: BLE001
+            self._last_action_change = False
+            self._clear_zoom()
             return f"error: {exc}"
 
     async def _run_tool_calls(self, calls: list[dict[str, Any]], gen: int) -> None:
@@ -923,6 +1389,7 @@ class QwenRealtimeController:
                 qwen_cap = 10
             max_steps = max(1, min(int(self._get_max_steps()), qwen_cap))
             reached_max = False
+            batch_stale = False
             for item in calls:
                 if gen != self._turn_gen or self._user_speaking or self._response_cancelled:
                     return
@@ -935,9 +1402,31 @@ class QwenRealtimeController:
                         args = {}
                 except json.JSONDecodeError:
                     args = {}
-                signature = name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False)
+                raw_name = name[len("computer_") :] if name.startswith("computer_") else name
+                if batch_stale:
+                    result = (
+                        "error: 上一步操作已经改变画面或视角，这一轮里排队的旧动作已取消；"
+                        "请看最新截图后重新规划下一步。"
+                    )
+                    await self._send(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {"type": "function_call_output", "call_id": call_id, "output": result},
+                        }
+                    )
+                    continue
+                view_frame = self._get_latest_frame()
+                view_ws = await asyncio.to_thread(_window_snapshot)
+                zoom_key = str(self._zoom_rect_px) if self._zoom_rect_px is not None else ""
+                view_key = (
+                    f"{_frame_fingerprint(view_frame)}|{view_ws.get('focused_id')}|"
+                    f"{str(view_ws.get('focused_title') or '')[:60]}|{zoom_key}"
+                )
+                signature = (
+                    name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False) + "@" + view_key
+                )
                 self._tool_call_counts[signature] = self._tool_call_counts.get(signature, 0) + 1
-                if self._tool_call_counts[signature] > 1:
+                if raw_name not in ("wait", "list_windows", "zoom") and self._tool_call_counts[signature] > 1:
                     print(f"[QWEN] repeated tool call blocked: {signature[:200]}", flush=True)
                     self._tool_locked = True
                     result = "error: 重复的工具调用已被阻止；立即等待用户的新指令。"
@@ -957,6 +1446,22 @@ class QwenRealtimeController:
                     )
                     await self._set_label("Listening", None)
                     return
+                if raw_name in ("wait", "list_windows"):
+                    self._observation_streak += 1
+                else:
+                    self._observation_streak = 0
+                if self._observation_streak > (2 if self._readonly_request else 3):
+                    self._tool_locked = True
+                    self._step_count += 1
+                    print(f"[QWEN] observation loop blocked: streak={self._observation_streak}", flush=True)
+                    result = "error: 连续观察多次没有进展；请停止调用工具，直接用已有信息回答或如实报告当前状态。"
+                    await self._send(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {"type": "function_call_output", "call_id": call_id, "output": result},
+                        }
+                    )
+                    continue
                 self._step_count += 1
                 if self._step_count > max_steps:
                     result = "error: max steps reached for this task"
@@ -965,6 +1470,16 @@ class QwenRealtimeController:
                     print(f"[QWEN] tool {name} {json.dumps(args, ensure_ascii=False)[:240]}", flush=True)
                     result = await self._execute_tool(name, args)
                     print(f"[QWEN]   -> {str(result)[:240]}", flush=True)
+                    if (
+                        raw_name not in ("wait", "list_windows", "zoom")
+                        and not self._readonly_request
+                        and not self._ambiguous_voice
+                        and not str(result).startswith("error: 工具调用已锁定")
+                    ):
+                        self._mutating_actions += 1
+                    if raw_name not in ("wait", "list_windows"):
+                        # Any zoom or mutating action invalidates the rest of this batched plan.
+                        batch_stale = True
                 if gen != self._turn_gen or self._user_speaking or self._response_cancelled:
                     return
                 await self._send(
@@ -980,7 +1495,8 @@ class QwenRealtimeController:
                 await self._set_label("Listening", None)
                 return
             await self._set_label("Working", "Action")
-            await self._send_latest_frame(force_fresh=True)
+            if self._zoom_rect_px is None:
+                await self._send_latest_frame(force_fresh=True)
             if gen != self._turn_gen or self._user_speaking or self._response_cancelled:
                 return
             response_req: dict[str, Any] = {"type": "response.create"}
@@ -1033,20 +1549,57 @@ class QwenRealtimeController:
             piece = str(ev.get("delta") or "")
             if piece:
                 self._user_transcript.append(piece)
+                partial = "".join(self._user_transcript).strip()
                 await self._emit(
-                    "live.transcript", role="user", text="".join(self._user_transcript).strip(), final=False
+                    "live.transcript", role="user", text=partial, final=False
                 )
+                if partial and not self._stop_word_handled and _has_stop_word(partial):
+                    self._stop_word_handled = True
+                    print(f"[QWEN] stop word detected (partial): {partial[:40]}", flush=True)
+                    await self._handle_voice_stop_word()
+                    return
+                if self._busy_at_speech_start and not self._speech_preempted and partial:
+                    if _is_ack_word(partial):
+                        if not self._utterance_is_ack:
+                            print(f"[QWEN] acknowledgement partial ignored: {partial[:40]}", flush=True)
+                        self._utterance_is_ack = True
+                        self._cancel_speech_grace()
+                    elif not _is_ack_prefix(partial):
+                        self._utterance_is_ack = False
+                        print(f"[QWEN] barge-in from partial: {partial[:40]}", flush=True)
+                        await self._preempt_for_barge_in()
         elif etype == "conversation.item.input_audio_transcription.completed":
             text = str(ev.get("transcript") or "").strip() or "".join(self._user_transcript).strip()
             self._user_transcript = []
             if text:
                 print(f"[QWEN] user: {text[:160]}", flush=True)
-                self._note_user_turn(text, "voice")
                 await self._emit("live.transcript", role="user", text=text, final=True)
+                if self._stop_word_handled:
+                    self._stop_word_handled = False
+                    return
+                if _has_stop_word(text):
+                    self._stop_word_handled = True
+                    print(f"[QWEN] stop word detected (final): {text[:40]}", flush=True)
+                    await self._handle_voice_stop_word()
+                    return
+                busy_at_start = self._busy_at_speech_start and not self._speech_preempted
+                if busy_at_start and _is_ack_word(text):
+                    print(f"[QWEN] short acknowledgement ignored: {text[:40]}", flush=True)
+                    return
+                self._note_user_turn(text, "voice")
+                if self._task_open or self._response_active or self._is_playing():
+                    await self.cancel_current("barge_in")
+                self._busy_at_speech_start = False
+                self._speech_preempted = False
                 if not self._task_open:
                     self._task_open = True
                     self._step_count = 0
                     await self._open_task(text)
+                await self._send_latest_frame(force_fresh=True)
+                response_req: dict[str, Any] = {"type": "response.create"}
+                if self._text_mode:
+                    response_req["response"] = {"modalities": ["text"]}
+                await self._send(response_req)
         elif etype == "response.created":
             await self._on_response_created()
         elif etype == "response.audio.delta":
@@ -1084,18 +1637,61 @@ class QwenRealtimeController:
     async def _on_speech_started(self) -> None:
         self._user_speaking = True
         self._speech_stopped_at = None
-        if self._response_active or self._is_playing() or self._task_open:
-            print("[QWEN] speech_started -> barge-in", flush=True)
-        await self.cancel_current("barge_in")
-        self._user_speaking = True
+        self._speech_started_at = time.monotonic()
+        self._speech_preempted = False
+        self._stop_word_handled = False
+        self._utterance_is_ack = False
+        self._busy_at_speech_start = bool(
+            self._task_open or self._response_active or self._is_playing()
+        )
+        self._cancel_speech_grace()
+        grace_gen = self._turn_gen
+        self._speech_grace_task = asyncio.create_task(
+            self._speech_grace(grace_gen), name="qwen-speech-grace"
+        )
+        print(
+            f"[QWEN] speech_started busy={self._busy_at_speech_start}",
+            flush=True,
+        )
         await self._emit("live.activity", who="user", active=True)
         await self._set_label("Listening", None)
-        await self._send_latest_frame(force_fresh=True)
 
     async def _on_speech_stopped(self) -> None:
+        self._cancel_speech_grace()
         self._user_speaking = False
         self._speech_stopped_at = time.monotonic()
         await self._emit("live.activity", who="user", active=False)
+
+    async def _speech_grace(self, gen: int) -> None:
+        """Cancel a long utterance promptly, but let short acknowledgements pass."""
+        try:
+            await asyncio.sleep(0.65)
+        except asyncio.CancelledError:
+            return
+        if gen != self._turn_gen or not self._user_speaking or self._text_mode:
+            return
+        if not (self._task_open or self._response_active or self._is_playing()):
+            return
+        print("[QWEN] speech still active after grace -> barge-in", flush=True)
+        await self._preempt_for_barge_in()
+
+    async def _preempt_for_barge_in(self) -> None:
+        if self._speech_preempted:
+            return
+        self._speech_preempted = True
+        self._cancel_speech_grace()
+        await self.cancel_current("barge_in")
+        if self._user_speaking:
+            await self._emit("live.activity", who="user", active=True)
+        await self._set_label("Listening", None)
+
+    async def _handle_voice_stop_word(self) -> None:
+        self._cancel_speech_grace()
+        self._speech_preempted = True
+        self._busy_at_speech_start = False
+        await self.cancel_current("stop_word")
+        await self._emit("live.activity", who="user", active=False)
+        await self._set_label("Listening", None)
 
     async def _on_response_created(self) -> None:
         self._response_active = True
@@ -1183,6 +1779,64 @@ class QwenRealtimeController:
             gen = self._turn_gen
             self._response_cancelled = False
             self._tool_task = asyncio.create_task(self._run_tool_calls(calls, gen), name="qwen-tools")
+            return
+        await self._finish_response()
+
+    async def _finish_response(self) -> None:
+        """Completion gate: don't trust a 'done' claim without execution evidence."""
+        if not self._task_open:
+            await self._set_label("Listening", None)
+            return
+        last_text = self._last_user_text or ""
+        operational = bool(self._ACTION_REQUEST_RE.search(last_text)) and not bool(
+            self._INFO_QUESTION_RE.search(last_text)
+        )
+        gate_on = not self._readonly_request and not self._ambiguous_voice
+        missing_action = gate_on and operational and self._mutating_actions == 0
+        no_visible_change = gate_on and self._last_action_change is False
+        repeated_no_change = gate_on and self._no_change_streak >= 2
+        if (missing_action or no_visible_change or repeated_no_change) and self._completion_nudges < 1:
+            self._completion_nudges += 1
+            if missing_action:
+                why = "你还没有执行任何操作"
+            elif no_visible_change:
+                why = "最近一次操作后没有观察到画面或焦点窗口变化"
+            else:
+                why = "连续多次操作都没有观察到画面变化"
+            nudge = (
+                f"（系统检查：{why}。请不要现在宣称完成；先查看最新截图，必要时用 computer_zoom 放大或 "
+                "computer_list_windows 检查当前状态，再决定继续完成还是如实告诉用户没有完成。"
+                "多步任务必须完成剩余步骤。）"
+            )
+            print(f"[QWEN] completion gate nudge: {why}", flush=True)
+            self._clear_zoom()
+            await self._send_latest_frame(force_fresh=True)
+            await self._send(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": nudge}],
+                    },
+                }
+            )
+            response_req: dict[str, Any] = {"type": "response.create"}
+            if self._text_mode:
+                response_req["response"] = {"modalities": ["text"]}
+            await self._send(response_req)
+            await self._set_label("Working", None)
+            return
+        if (missing_action or no_visible_change or repeated_no_change) and self._completion_nudges >= 1:
+            print("[QWEN] completion gate: task ended unverified", flush=True)
+            await self._emit(
+                "live.transcript",
+                role="assistant",
+                text="（未验证完成：没有观察到操作生效，请检查屏幕后重试。）",
+                final=True,
+            )
+            await self._close_open_task("unverified", "completion_unverified")
+            await self._set_label("Listening", None)
             return
         await self._close_open_task("completed", "completed")
         await self._set_label("Listening", None)
