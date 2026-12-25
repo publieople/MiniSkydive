@@ -171,7 +171,7 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 > **模型与协议说明：**
 > - **HTTP 视觉推理大模型（`dialect: "deepseek"`）**：兼容任意支持图像输入（`image_url`）的 OpenAI `/v1/chat/completions` 多模态接口。
 > - **全双工 Realtime 流式接口（`openai_realtime` / `gemini_live`）**：原生支持 **OpenAI Realtime API**（`/v1/realtime`）与 **Google Gemini Live API**（`BidiGenerateContent`，如 `gemini-2.0-flash-live-001`，内置 `contextWindowCompression` 与 `sessionResumption` 长会话续接），自动适配 Windows 系统代理（Clash / v2rayN）。
-> - **Qwen Omni Realtime（`qwen_realtime`，本项目 fork 默认）**：直连阿里云百炼 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`，支持 16 kHz 语音输入、24 kHz 语音输出、语义 VAD 打断、`gummy-realtime-v1` 中文语音转写、实时屏幕帧与 `computer_*` 工具调用；在 `.env.local` 写入 `DASHSCOPE_API_KEY=...` 即可启动，可用 `voice` 覆盖音色。
+> - **Qwen Omni Realtime（`qwen_realtime`，本项目 fork 默认）**：直连阿里云百炼 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`，支持 16 kHz 语音输入、24 kHz 语音输出、语义 VAD 打断、`gummy-realtime-v1` 中文语音转写、实时屏幕帧与 `computer_*` 工具调用；在 `.env.local` 写入 `DASHSCOPE_API_KEY=...` 即可启动，可用 `voice` 覆盖音色。Linux 端另支持 AT-SPI/Chrome DOM `computer_targets` + `click(ref=...)`、原生高清 `computer_zoom`、观察帧过期校验、局部动作验证、悬停点击与客户端抓帧缓存（详见 `docs/linux.zh-CN.md`）。
 > - **语音识别模型（ASR）**：默认内置本地 `SenseVoice-Small int8` 流式语音模型（零 API Key 开箱即用），也支持随时切换 **Remote API**（使用原生 Realtime 语音流模式时音频直连实时大模型，无需额外 ASR）。
 
 <br />

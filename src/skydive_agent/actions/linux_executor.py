@@ -293,13 +293,30 @@ def _encode_pil_to_frame(im: Image.Image, *, max_edge: int, jpeg_quality: int, s
     return ScreenFrame(jpeg_bytes=buf.getvalue(), width=rgb.width, height=rgb.height, seq=seq)
 
 
-def capture_linux_screen(
+def _clamp_capture_region(
+    region: tuple[int, int, int, int], width: int, height: int
+) -> tuple[int, int, int, int]:
+    x, y, w, h = (int(v) for v in region)
+    x = max(0, min(max(0, width - 1), x))
+    y = max(0, min(max(0, height - 1), y))
+    w = max(1, min(width - x, w))
+    h = max(1, min(height - y, h))
+    return x, y, w, h
+
+
+def _crop_capture_region(im: Image.Image, region: tuple[int, int, int, int] | None) -> Image.Image:
+    if region is None:
+        return im
+    x, y, w, h = _clamp_capture_region(region, im.width, im.height)
+    return im.crop((x, y, x + w, y + h))
+
+
+def capture_linux_image(
     *,
-    max_edge: int = 1280,
-    jpeg_quality: int = 65,
-    seq: int = 0,
-) -> ScreenFrame:
-    """Capture primary Linux desktop screen across X11, Wayland, and Xvfb."""
+    region: tuple[int, int, int, int] | None = None,
+    timeout: float = 3.5,
+) -> Image.Image:
+    """Capture the primary Linux desktop (or a pixel region) as an RGB image."""
     # 1. Fast XShm capture via `mss` if installed (works on X11 & XWayland & Xvfb)
     if os.environ.get("DISPLAY") and detect_linux_session_type() != "wayland":
         try:
@@ -309,7 +326,7 @@ def capture_linux_screen(
                 mon = sct.monitors[1] if len(sct.monitors) >= 2 else sct.monitors[0]
                 shot = sct.grab(mon)
                 im = Image.frombytes("RGB", shot.size, shot.rgb)
-                return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+                return _crop_capture_region(im, region).copy()
         except Exception:
             pass
 
@@ -319,7 +336,7 @@ def capture_linux_screen(
 
         im = ImageGrab.grab()
         if im and im.width > 0 and im.height > 0:
-            return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+            return _crop_capture_region(im.convert("RGB"), region).copy()
     except Exception:
         pass
 
@@ -345,16 +362,53 @@ def capture_linux_screen(
         last_err = "no Linux screenshot utility available (install python3-mss, grim, scrot, or gnome-screenshot)"
         for cmd in candidates:
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.5)
+                native_region = False
+                if region is not None and cmd[0] == "grim" and cmd[1] == str(tmp_path):
+                    x, y, w, h = (int(v) for v in region)
+                    cmd = ["grim", "-g", f"{x},{y} {w}x{h}", str(tmp_path)]
+                    native_region = True
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
                 if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
                     with Image.open(tmp_path) as im:
-                        return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+                        rgb = im.convert("RGB")
+                        if not native_region:
+                            rgb = _crop_capture_region(rgb, region)
+                        return rgb.copy()
                 last_err = (res.stderr or res.stdout or f"{cmd[0]} rc={res.returncode}").strip()
             except Exception as exc:
                 last_err = str(exc)
         raise RuntimeError(f"Linux screen capture failed: {last_err}")
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def encode_linux_frame(
+    im: Image.Image,
+    *,
+    max_edge: int = 1280,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    region: tuple[int, int, int, int] | None = None,
+) -> ScreenFrame:
+    """Encode an already-captured image (optionally cropping a region) into a ScreenFrame."""
+    return _encode_pil_to_frame(
+        _crop_capture_region(im, region),
+        max_edge=max_edge,
+        jpeg_quality=jpeg_quality,
+        seq=seq,
+    )
+
+
+def capture_linux_screen(
+    *,
+    max_edge: int = 1280,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    region: tuple[int, int, int, int] | None = None,
+) -> ScreenFrame:
+    """Capture primary Linux desktop screen (or a pixel region) across X11, Wayland, and Xvfb."""
+    im = capture_linux_image(region=region)
+    return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
 
 
 def check_linux_permissions() -> dict[str, Any]:
@@ -670,6 +724,8 @@ class LinuxExecutor:
                 lines.append(f"down {a}")
             elif kind == "up":
                 lines.append(f"up {a}")
+            elif kind == "sleep":
+                lines.append(f"sleep {max(0, int(a))}")
         res = self._run_cmd(
             [helper, "batch", str(max(1, int(sw))), str(max(1, int(sh)))],
             stdin_bytes=("\n".join(lines) + "\n").encode("utf-8"),
@@ -714,6 +770,8 @@ class LinuxExecutor:
                     args.extend(["mousedown", str(a)])
                 elif kind == "up":
                     args.extend(["mouseup", str(a)])
+                elif kind == "sleep":
+                    args.extend(["sleep", f"{max(0, int(a)) / 1000.0:.3f}"])
             res = self._run_cmd(args)
             if res.returncode != 0:
                 raise RuntimeError(f"xdotool failed: {res.stderr.decode('utf-8', errors='replace').strip()}")
@@ -738,23 +796,39 @@ class LinuxExecutor:
                 elif kind == "up":
                     code = "0x80" if a == 1 else ("0x81" if a == 3 else "0x82")
                     self._run_cmd(["ydotool", "click", code])
+                elif kind == "sleep":
+                    time.sleep(max(0, int(a)) / 1000.0)
             return
 
         # Zero-CLI X11 fallback via libX11 + libXtst
         if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
             if self._xtest is None:
                 self._xtest = _XTestFallback()
-            expanded: list[tuple[str, int, int]] = []
+            segment: list[tuple[str, int, int]] = []
+
+            def flush_segment() -> None:
+                if not segment:
+                    return
+                expanded: list[tuple[str, int, int]] = []
+                for kind, a, b in segment:
+                    if kind == "move_fast":
+                        expanded.append(("move", a, b))
+                    elif kind == "click":
+                        for _ in range(max(1, b)):
+                            expanded.append(("down", a, 0))
+                            expanded.append(("up", a, 0))
+                    else:
+                        expanded.append((kind, a, b))
+                self._xtest.pointer_op(expanded)
+                segment.clear()
+
             for kind, a, b in ops:
-                if kind == "move_fast":
-                    expanded.append(("move", a, b))
-                elif kind == "click":
-                    for _ in range(max(1, b)):
-                        expanded.append(("down", a, 0))
-                        expanded.append(("up", a, 0))
+                if kind == "sleep":
+                    flush_segment()
+                    time.sleep(max(0, int(a)) / 1000.0)
                 else:
-                    expanded.append((kind, a, b))
-            self._xtest.pointer_op(expanded)
+                    segment.append((kind, a, b))
+            flush_segment()
             return
 
         raise RuntimeError("No Linux pointer backend available (install `xdotool` for X11 or `ydotool` for Wayland)")
@@ -913,18 +987,28 @@ class LinuxExecutor:
                 px, py = self._map_xy(a["x"], a["y"], frame)
                 btn = self._btn_num(a.get("button", "left"))
                 cnt = max(1, int(a.get("count", 1)))
-                await asyncio.to_thread(self._pointer_sync, [("move", px, py), ("click", btn, cnt)])
+                await asyncio.to_thread(
+                    self._pointer_sync,
+                    [("move", px, py), ("sleep", 45, 0), ("click", btn, cnt)],
+                )
             elif v == "double_click":
                 px, py = self._map_xy(a["x"], a["y"], frame)
-                await asyncio.to_thread(self._pointer_sync, [("move", px, py), ("click", 1, 2)])
+                await asyncio.to_thread(
+                    self._pointer_sync,
+                    [("move", px, py), ("sleep", 45, 0), ("click", 1, 2)],
+                )
             elif v == "right_click":
                 px, py = self._map_xy(a["x"], a["y"], frame)
-                await asyncio.to_thread(self._pointer_sync, [("move", px, py), ("click", 3, 1)])
+                await asyncio.to_thread(
+                    self._pointer_sync,
+                    [("move", px, py), ("sleep", 45, 0), ("click", 3, 1)],
+                )
             elif v == "mouse_down":
                 ops: list[tuple[str, int, int]] = []
                 if a.get("x") is not None and a.get("y") is not None:
                     px, py = self._map_xy(a["x"], a["y"], frame)
                     ops.append(("move", px, py))
+                    ops.append(("sleep", 30, 0))
                 ops.append(("down", self._btn_num(a.get("button", "left")), 0))
                 await asyncio.to_thread(self._pointer_sync, ops)
             elif v == "mouse_up":
@@ -932,13 +1016,14 @@ class LinuxExecutor:
                 if a.get("x") is not None and a.get("y") is not None:
                     px, py = self._map_xy(a["x"], a["y"], frame)
                     ops.append(("move", px, py))
+                    ops.append(("sleep", 30, 0))
                 ops.append(("up", self._btn_num(a.get("button", "left")), 0))
                 await asyncio.to_thread(self._pointer_sync, ops)
             elif v == "drag":
                 x1, y1 = self._map_xy(a["x1"], a["y1"], frame)
                 x2, y2 = self._map_xy(a["x2"], a["y2"], frame)
                 steps = 12
-                ops = [("move", x1, y1), ("down", 1, 0)]
+                ops = [("move", x1, y1), ("sleep", 35, 0), ("down", 1, 0)]
                 for i in range(1, steps + 1):
                     ix = int(round(x1 + (x2 - x1) * i / steps))
                     iy = int(round(y1 + (y2 - y1) * i / steps))
@@ -981,7 +1066,7 @@ class LinuxExecutor:
                 px, py = self._map_xy(a["x"], a["y"], frame)
                 dx = int(a.get("dx", 0))
                 dy = int(a.get("dy", 0))
-                ops = [("move", px, py)]
+                ops = [("move", px, py), ("sleep", 30, 0)]
                 # X11 wheel buttons: 4=up, 5=down, 6=left, 7=right
                 if dy != 0:
                     ticks = max(1, min(20, abs(dy) if abs(dy) <= 20 else max(1, abs(dy) // 60)))

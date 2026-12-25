@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +19,8 @@ from skydive_agent.llm import qwen_realtime as qr
 from skydive_agent.llm.qwen_realtime import (
     QWEN_TOOL_SPECS,
     QwenRealtimeController,
+    _compare_frames,
+    _crop_frame_norm,
     _has_stop_word,
     _is_ack_word,
     build_qwen_session_update,
@@ -304,6 +307,69 @@ class QwenP0Tests(unittest.IsolatedAsyncioTestCase):
         # Avoid leaking the 650 ms speech-grace task if one is still pending.
         ctl._cancel_speech_grace()
         await asyncio.sleep(0)
+
+    async def test_local_roi_catches_change_global_diff_misses(self) -> None:
+        before = _frame(seq=1)
+        after = _frame(seq=2, box=(634, 394, 645, 405))
+        global_changed, _ = _compare_frames(before, after)
+        self.assertFalse(global_changed)
+        roi = [390.0, 375.0, 320.0, 250.0]
+        crop_before = _crop_frame_norm(before, roi)
+        crop_after = _crop_frame_norm(after, roi)
+        self.assertIsNotNone(crop_before)
+        self.assertIsNotNone(crop_after)
+        roi_changed, _ = _compare_frames(crop_before, crop_after)
+        self.assertTrue(roi_changed)
+
+        ctl = FakeController()
+        ctl.fresh = after
+        result = await ctl._verify_after_action(
+            before,
+            {"focused_id": 1, "focused_title": "Test Window", "focused_app": "test", "count": 1},
+            settle_s=0,
+            roi_norm=roi,
+        )
+        self.assertIn("observed_change: yes", result)
+        self.assertIn("roi_changed: yes", result)
+
+    def test_click_ref_resolves_to_normalized_center_and_roi(self) -> None:
+        ctl = FakeController()
+        info = {
+            "ref": "t1",
+            "role": "push button",
+            "name": "OK",
+            "bounds": [100, 100, 200, 50],
+            "center_norm": [156, 78],
+            "screen_size": [2560, 1600],
+        }
+        ctl._target_registry["t1"] = info
+        resolved, err = ctl._resolve_click_ref("click", {"ref": "t1", "button": "left"})
+        self.assertIsNone(err)
+        self.assertEqual(resolved["x"], 156)
+        self.assertEqual(resolved["y"], 78)
+        roi = ctl._roi_norm_for_action("click", resolved, info)
+        self.assertIsNotNone(roi)
+        self.assertGreater(roi[2], 0)
+        self.assertGreater(roi[3], 0)
+        self.assertLessEqual(roi[0] + roi[2], 1000.0)
+        self.assertLessEqual(roi[1] + roi[3], 1000.0)
+
+    def test_roi_for_coordinate_click_and_non_click(self) -> None:
+        ctl = FakeController()
+        coord_roi = ctl._roi_norm_for_action("click", {"x": 500, "y": 500}, None)
+        self.assertEqual(coord_roi, [430.0, 450.0, 140.0, 100.0])
+        self.assertIsNone(ctl._roi_norm_for_action("scroll", {"x": 500, "y": 500}, None))
+
+    def test_negative_instruction_marks_zoom_request_readonly(self) -> None:
+        ctl = FakeController()
+        ctl._note_user_turn("请调用 computer_zoom 放大屏幕中央，然后描述看到什么，不要点击。", "text")
+        self.assertTrue(ctl._readonly_request)
+
+    async def test_zoom_is_exempt_from_stale_observation_gate(self) -> None:
+        ctl = FakeController()
+        ctl._obs_anchor = _frame(seq=1)
+        ctl._obs_at = time.monotonic() - 60.0
+        self.assertIsNone(await ctl._observation_gate("zoom", {}))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from PIL import Image, ImageChops, ImageStat
 
 from ..config import LLMConfig, sanitize_ascii_field, sanitize_api_token
 from ..types import ActionCommand, ActionResult, ScreenFrame
+from .desktop_targets import collect_desktop_targets, format_targets_for_model
 
 QWEN_DEFAULT_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
 QWEN_DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
@@ -36,6 +37,9 @@ QWEN_INPUT_RATE = 16000
 QS_MAX_IMAGE_BYTES = 170_000  # keep base64 payload comfortably under the 256 KB wire cap
 QS_MAX_ZOOM_PER_TASK = 3
 QS_MIN_ZOOM_SPAN = 40
+QS_OBS_MAX_AGE_S = 10.0
+QS_STALE_RATIO = 0.002
+QS_STALE_MEAN_ABS = 0.6
 
 
 def _normalize_url_key(raw: str) -> str:
@@ -127,7 +131,10 @@ def build_qwen_system_prompt() -> str:
         "你可以通过工具真正操作这台电脑：\n"
         "- computer_list_windows：列出桌面窗口（id、应用、标题、是否聚焦、工作区）。\n"
         "- computer_activate_window：按 window_id 激活窗口并切到它所在的工作区。\n"
-        "- computer_click：点击 (x, y)；button 可选 left/right/middle，double_click=true 为双击。\n"
+        "- computer_targets：只读获取当前聚焦窗口里可访问性元素（按钮/输入框/菜单项等）的紧凑列表，"
+        "返回 ref（t1、t2…）、role、name、center_norm；比从截图目测更准。\n"
+        "- computer_click：点击 ref（如 ref=\"t3\"，来自最近一次 computer_targets），或用 (x, y) 归一化坐标；"
+        "button 可选 left/right/middle，double_click=true 为双击。\n"
         "- computer_drag：从 (start_x, start_y) 拖到 (end_x, end_y)。\n"
         "- computer_scroll：在 (x?, y?) 处滚动，direction 为 up/down/left/right，pages 为页数。\n"
         "- computer_type：向当前焦点输入文本。\n"
@@ -171,13 +178,36 @@ def build_qwen_system_prompt() -> str:
         "不要把放大后的坐标当成全屏坐标直接使用。\n"
         "13. 每个动作的工具结果里都有 observed_change（yes/no/unknown）。如果返回 no，"
         "说明操作后画面和焦点窗口都没有变化：先重新看最新截图或 computer_zoom 检查，不要原样重试。"
-        "多步任务还没全部完成时不能结束回答；没有把握时如实说明尚未完成，不要说已经完成。\n\n"
+        "多步任务还没全部完成时不能结束回答；没有把握时如实说明尚未完成，不要说已经完成。\n"
+        "14. 需要点击窗口内的按钮、链接、输入框或菜单项时，优先先调用 computer_targets 获取元素列表，"
+        "再用 computer_click(ref=\"tN\") 点击；元素列表里的名字和角色比目测坐标更可靠。"
+        "ref 只在下一次动作或缩放前有效，任何动作/缩放后都要重新 computer_targets。"
+        "如果返回 targets: 0（终端或未开无障碍的 Chrome 等），退回截图+computer_zoom 的坐标路线，不要反复获取。"
+        "若工具返回 stale_observation 或 ref 失效，说明屏幕或观察帧已变化，系统会补发最新截图，请按新图重新规划，不要沿用旧坐标。\n\n"
         "安全：删除文件、发送消息、支付、修改系统设置、关闭有未保存内容的窗口等高风险操作，必须先口头向用户确认；"
         "绝不替用户输入密码、验证码或访问凭据。"
     )
 
 
 QWEN_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "computer_targets",
+            "description": (
+                "只读获取当前聚焦窗口的可访问性元素列表（按钮、输入框、菜单项、链接等），"
+                "返回 ref、role、name、center_norm；用于 computer_click(ref=...)。"
+                "不点击、不改变屏幕；若当前窗口未暴露无障碍元素会明确返回 targets: 0。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "最多返回多少个元素，默认 60，上限 120"},
+                },
+                "required": [],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -203,16 +233,20 @@ QWEN_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "computer_click",
-            "description": "用最近一张屏幕截图的 0..1000 归一化坐标点击鼠标。",
+            "description": (
+                "点击鼠标：优先用 computer_targets 返回的 ref（如 ref=\"t3\"）；"
+                "也可以用最近一张屏幕截图的 0..1000 归一化坐标 (x, y)。ref 与坐标二选一。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "ref": {"type": "string", "description": 'computer_targets 返回的元素引用，如 "t3"'},
                     "x": {"type": "integer", "description": "0..1000 横坐标（0=最左，1000=最右）"},
                     "y": {"type": "integer", "description": "0..1000 纵坐标（0=最上，1000=最下）"},
                     "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "鼠标按键，默认 left"},
                     "double_click": {"type": "boolean", "description": "true 表示双击"},
                 },
-                "required": ["x", "y"],
+                "required": [],
             },
         },
     },
@@ -680,6 +714,35 @@ def _make_zoom_frame(base_frame: ScreenFrame, rect_px: tuple[int, int, int, int]
         return None
 
 
+def _crop_frame_norm(frame: ScreenFrame, roi_norm: list[float]) -> ScreenFrame | None:
+    """Crop a normalized (0..1000) region out of a frame, preserving its pixels."""
+    if not frame.jpeg_bytes or not isinstance(roi_norm, list) or len(roi_norm) != 4:
+        return None
+    try:
+        with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            x0 = int(round(max(0.0, min(1000.0, float(roi_norm[0]))) / 1000.0 * w))
+            y0 = int(round(max(0.0, min(1000.0, float(roi_norm[1]))) / 1000.0 * h))
+            rw = int(round(max(4.0, float(roi_norm[2])) / 1000.0 * w))
+            rh = int(round(max(4.0, float(roi_norm[3])) / 1000.0 * h))
+            x1 = min(w, x0 + rw)
+            y1 = min(h, y0 + rh)
+            if x1 - x0 < 4 or y1 - y0 < 4:
+                return None
+            cropped = rgb.crop((x0, y0, x1, y1))
+            buf = io.BytesIO()
+            cropped.save(buf, format="JPEG", quality=82)
+            return ScreenFrame(
+                jpeg_bytes=buf.getvalue(),
+                width=cropped.width,
+                height=cropped.height,
+                seq=frame.seq,
+            )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class QwenRealtimeController:
     """Protocol/session controller for Qwen Omni Realtime behind `RealtimeSessionBridge`."""
 
@@ -765,6 +828,11 @@ class QwenRealtimeController:
         self._assistant_transcript: list[str] = []
         self._assistant_text: list[str] = []
         self._final_transcript = ""
+        self._target_registry: dict[str, dict[str, Any]] = {}
+        self._obs_frame: ScreenFrame | None = None
+        self._obs_anchor: ScreenFrame | None = None
+        self._obs_at = 0.0
+        self._obs_ws: dict[str, Any] = {}
         self._half_duplex = os.environ.get("SKYDIVE_QWEN_MUTE_WHILE_SPEAKING", "").strip().lower() in (
             "1",
             "true",
@@ -792,6 +860,11 @@ class QwenRealtimeController:
         self._tool_call_counts = {}
         self._opened_urls = set()
         self._tool_locked = False
+        self._clear_targets()
+        self._obs_frame = None
+        self._obs_anchor = None
+        self._obs_at = 0.0
+        self._obs_ws = {}
         self._clear_zoom()
         self._zoom_count = 0
         self._mutating_actions = 0
@@ -909,7 +982,12 @@ class QwenRealtimeController:
                     return out
         return None
 
-    async def _send_frame_now(self, frame: ScreenFrame | None) -> bool:
+    async def _send_frame_now(
+        self,
+        frame: ScreenFrame | None,
+        *,
+        anchor_frame: ScreenFrame | None = None,
+    ) -> bool:
         if frame is None or not frame.jpeg_bytes:
             return False
         data = self._prepare_image(frame.jpeg_bytes)
@@ -924,6 +1002,10 @@ class QwenRealtimeController:
         if ok:
             self._last_frame_at = time.monotonic()
             self._last_frame_seq = frame.seq
+            self._obs_frame = frame
+            self._obs_anchor = anchor_frame or frame
+            self._obs_at = self._last_frame_at
+            self._obs_ws = await asyncio.to_thread(_window_snapshot)
         return ok
 
     async def _send_latest_frame(self, *, force_fresh: bool = False) -> bool:
@@ -938,6 +1020,19 @@ class QwenRealtimeController:
             except Exception as exc:  # noqa: BLE001
                 print(f"[QWEN] fresh frame capture failed: {exc}", flush=True)
         return await self._send_frame_now(frame)
+
+    async def _capture_region_frame(
+        self, seq: int, region_norm: list[float]
+    ) -> ScreenFrame | None:
+        """Ask the client for a native-resolution capture of a full-screen normalized region."""
+        fn: Any = self._capture_fresh
+        try:
+            return await fn(seq, region_norm=region_norm, timeout_s=0.8)
+        except TypeError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            print(f"[QWEN] native region capture failed: {exc}", flush=True)
+            return None
 
     async def push_frame(self, frame: ScreenFrame, change_ratio: float = 0.0) -> None:
         if frame is None or not self.ready or not self._audio_primed:
@@ -960,6 +1055,9 @@ class QwenRealtimeController:
     def _clear_zoom(self) -> None:
         self._zoom_base_frame = None
         self._zoom_rect_px = None
+
+    def _clear_targets(self) -> None:
+        self._target_registry.clear()
 
     def _cancel_speech_grace(self) -> None:
         task = self._speech_grace_task
@@ -1055,6 +1153,8 @@ class QwenRealtimeController:
     _READONLY_RE = re.compile(
         r"(?:列出|看看|看一下|显示|告诉我|有哪些|哪些|什么).{0,16}(?:窗口|屏幕|桌面)"
         r"|(?:窗口|屏幕|桌面).{0,16}(?:有哪些|哪些|有什么|什么|列出|显示)"
+        r"|不要(?:点击|操作|输入|修改|执行|打开)"
+        r"|只(?:汇报|描述|回答|看看|观察)"
     )
     _MUTATING_TOOLS = {
         "click",
@@ -1088,6 +1188,11 @@ class QwenRealtimeController:
         self._tool_call_counts = {}
         self._opened_urls = set()
         self._tool_locked = False
+        self._clear_targets()
+        self._obs_frame = None
+        self._obs_anchor = None
+        self._obs_at = 0.0
+        self._obs_ws = {}
         self._clear_zoom()
         self._zoom_count = 0
         self._mutating_actions = 0
@@ -1245,24 +1350,35 @@ class QwenRealtimeController:
             max(5, min(base_w, int(round(cw)))),
             max(5, min(base_h, int(round(ch)))),
         )
-        zoom_frame = _make_zoom_frame(base_frame, rect_px)
+        left_px, top_px, cw_px, ch_px = rect_px
+        norm_rect = [
+            round(left_px / base_w * 1000, 1),
+            round(top_px / base_h * 1000, 1),
+            round(cw_px / base_w * 1000, 1),
+            round(ch_px / base_h * 1000, 1),
+        ]
+        latest = self._get_latest_frame()
+        req_seq = max(
+            base_frame.seq,
+            self._last_frame_seq,
+            latest.seq if latest is not None else 0,
+        ) + 1
+        zoom_frame = await self._capture_region_frame(req_seq, norm_rect)
+        native_zoom = zoom_frame is not None and bool(zoom_frame.jpeg_bytes)
+        if not native_zoom:
+            zoom_frame = _make_zoom_frame(base_frame, rect_px)
         if zoom_frame is None:
             return "error: could not crop/zoom the current screenshot"
-        ok = await self._send_frame_now(zoom_frame)
+        ok = await self._send_frame_now(zoom_frame, anchor_frame=base_frame)
         if not ok:
             return "error: failed to send zoomed view to model"
         self._zoom_base_frame = base_frame
         self._zoom_rect_px = rect_px
         self._zoom_count += 1
-        left, top, cw, ch = rect_px
-        norm_rect = [
-            round(left / base_w * 1000, 1),
-            round(top / base_h * 1000, 1),
-            round(cw / base_w * 1000, 1),
-            round(ch / base_h * 1000, 1),
-        ]
+        self._clear_targets()
         print(
-            f"[QWEN] zoom {self._zoom_count}/{QS_MAX_ZOOM_PER_TASK} rect_px={rect_px} full={norm_rect}",
+            f"[QWEN] zoom {self._zoom_count}/{QS_MAX_ZOOM_PER_TASK} rect_px={rect_px} "
+            f"full={norm_rect} native={native_zoom} out={zoom_frame.width}x{zoom_frame.height}",
             flush=True,
         )
         return (
@@ -1276,6 +1392,7 @@ class QwenRealtimeController:
         before_ws: dict[str, Any],
         *,
         settle_s: float = 0.22,
+        roi_norm: list[float] | None = None,
     ) -> str:
         if settle_s > 0:
             await asyncio.sleep(settle_s)
@@ -1296,10 +1413,17 @@ class QwenRealtimeController:
         metrics: dict[str, float] = {}
         if before_frame is not None and after_frame is not None:
             frame_changed, metrics = _compare_frames(before_frame, after_frame)
+        roi_changed: bool | None = None
+        roi_metrics: dict[str, float] = {}
+        if roi_norm is not None and before_frame is not None and after_frame is not None:
+            before_roi = _crop_frame_norm(before_frame, roi_norm)
+            after_roi = _crop_frame_norm(after_frame, roi_norm)
+            if before_roi is not None and after_roi is not None:
+                roi_changed, roi_metrics = _compare_frames(before_roi, after_roi)
         ws_changed = bool(before_ws) and before_ws != after_ws
-        if frame_changed is True or ws_changed:
+        if frame_changed is True or roi_changed is True or ws_changed:
             observed: bool | None = True
-        elif frame_changed is False and not ws_changed:
+        elif frame_changed is False and roi_changed in (False, None) and not ws_changed:
             observed = False
         else:
             observed = None
@@ -1312,14 +1436,19 @@ class QwenRealtimeController:
         self._action_evidence.append(
             {
                 "frame_changed": frame_changed,
+                "roi_changed": roi_changed,
                 "window_changed": ws_changed,
                 "observed_change": observed,
                 **metrics,
+                **({f"roi_{k}": v for k, v in roi_metrics.items()} if roi_metrics else {}),
             }
         )
         parts = [f"observed_change: {'yes' if observed is True else 'no' if observed is False else 'unknown'}"]
         if metrics:
             parts.append(f"changed_ratio: {metrics.get('changed_ratio')}")
+        if roi_metrics:
+            parts.append(f"roi_changed: {'yes' if roi_changed is True else 'no'}")
+            parts.append(f"roi_changed_ratio: {roi_metrics.get('changed_ratio')}")
         if after_ws.get("focused_title"):
             parts.append(f"active_window_title: {after_ws['focused_title']}")
         if observed is False:
@@ -1329,13 +1458,135 @@ class QwenRealtimeController:
             )
         return "; ".join(parts)
 
+    async def _observation_gate(self, raw: str, ws_now: dict[str, Any]) -> str | None:
+        """Reject actions grounded in a frame that is stale or no longer matches."""
+        # zoom sees its own freshly captured ROI; list_windows/targets and
+        # app/url actions do not rely on remembered screen coordinates.
+        if raw in ("open_app", "open_url", "activate_window", "zoom"):
+            return None
+        anchor = self._obs_anchor
+        if anchor is None:
+            return None
+        reasons: list[str] = []
+        age = max(0.0, time.monotonic() - self._obs_at)
+        if age > QS_OBS_MAX_AGE_S:
+            reasons.append(f"frame_age={age:.1f}s")
+        latest = self._get_latest_frame()
+        if latest is not None and latest.seq != anchor.seq:
+            changed, metrics = _compare_frames(anchor, latest)
+            if changed is True and (
+                metrics.get("changed_ratio", 0.0) > QS_STALE_RATIO
+                or metrics.get("mean_abs_diff", 0.0) > QS_STALE_MEAN_ABS
+            ):
+                reasons.append(
+                    f"screen_changed(ratio={metrics.get('changed_ratio')}, mean_abs={metrics.get('mean_abs_diff')})"
+                )
+        obs_ws = self._obs_ws or {}
+        if obs_ws and ws_now:
+            old_id, new_id = obs_ws.get("focused_id"), ws_now.get("focused_id")
+            if old_id is not None and new_id is not None:
+                if old_id != new_id:
+                    reasons.append("focused_window_changed")
+            else:
+                old_title = str(obs_ws.get("focused_title") or "")
+                new_title = str(ws_now.get("focused_title") or "")
+                if old_title and new_title and old_title != new_title:
+                    reasons.append("focused_title_changed")
+        if not reasons:
+            return None
+        print(f"[QWEN] stale observation rejected ({', '.join(reasons)}); refreshing frame", flush=True)
+        await self._send_latest_frame(force_fresh=True)
+        self._clear_targets()
+        return (
+            f"error: stale_observation ({', '.join(reasons)}): 你看到的截图已过期或屏幕/焦点窗口发生了变化；"
+            "系统已补发最新截图，请按最新截图重新规划，不要沿用旧坐标或旧 ref。"
+        )
+
+    def _resolve_click_ref(self, raw: str, args: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        if raw not in ("click", "double_click", "right_click"):
+            return args, None
+        ref_raw = args.get("ref")
+        if ref_raw is None or str(ref_raw).strip() == "":
+            return args, None
+        ref = str(ref_raw).strip().lower().lstrip("#")
+        info = self._target_registry.get(ref)
+        if info is None:
+            return None, (
+                f"error: ref \"{ref}\" 不存在或已过期；请重新调用 computer_targets 获取最新元素列表，"
+                "或改用最近截图坐标 computer_click(x,y)。"
+            )
+        center = info.get("center_norm") or []
+        if len(center) != 2:
+            return None, f"error: ref \"{ref}\" 缺少坐标；请重新调用 computer_targets。"
+        out = dict(args)
+        out["ref"] = ref
+        out["x"] = int(center[0])
+        out["y"] = int(center[1])
+        return out, None
+
+    async def _execute_targets(self, args: dict[str, Any]) -> str:
+        try:
+            limit = int(args.get("limit", 60))
+        except (TypeError, ValueError):
+            limit = 60
+        limit = max(1, min(120, limit))
+        data = await asyncio.to_thread(collect_desktop_targets, max_targets=limit)
+        result = format_targets_for_model(data, self._target_registry)
+        print(f"[QWEN] targets: {len(self._target_registry)} refs ok={data.get('ok')}", flush=True)
+        return result
+
+    def _roi_norm_for_action(
+        self,
+        raw: str,
+        args: dict[str, Any],
+        ref_info: dict[str, Any] | None,
+    ) -> list[float] | None:
+        if raw not in ("click", "double_click", "right_click"):
+            return None
+        if ref_info:
+            bounds = ref_info.get("bounds")
+            dims = ref_info.get("screen_size")
+            if (
+                isinstance(bounds, list)
+                and len(bounds) == 4
+                and isinstance(dims, list)
+                and len(dims) == 2
+                and dims[0] > 0
+                and dims[1] > 0
+            ):
+                sw, sh = float(dims[0]), float(dims[1])
+                x, y, w, h = (float(v) for v in bounds)
+                pad = max(24.0, max(w, h) * 0.25)
+                x0, y0 = max(0.0, x - pad), max(0.0, y - pad)
+                x1, y1 = min(sw, x + w + pad), min(sh, y + h + pad)
+                return [
+                    x0 / sw * 1000.0,
+                    y0 / sh * 1000.0,
+                    max(4.0, (x1 - x0) / sw * 1000.0),
+                    max(4.0, (y1 - y0) / sh * 1000.0),
+                ]
+        try:
+            cx, cy = float(args["x"]), float(args["y"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        half_w, half_h = 70.0, 50.0
+        x0, y0 = max(0.0, cx - half_w), max(0.0, cy - half_h)
+        x1, y1 = min(1000.0, cx + half_w), min(1000.0, cy + half_h)
+        return [x0, y0, max(4.0, x1 - x0), max(4.0, y1 - y0)]
+
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> str:
         raw = name[len("computer_"):] if name.startswith("computer_") else name
         if self._tool_locked:
             return "error: 工具调用已锁定；请停止操作并简短告诉用户。"
         if self._ambiguous_voice:
             return "error: 用户的话过短或不清晰，禁止调用任何工具；请先用语音请用户重说或确认意图。"
+        if raw == "targets":
+            return await self._execute_targets(args)
         if raw == "zoom":
+            ws_now = await asyncio.to_thread(_window_snapshot)
+            stale = await self._observation_gate("zoom", ws_now)
+            if stale:
+                return stale
             return await self._execute_zoom(args)
         if self._readonly_request and raw in self._MUTATING_TOOLS:
             return (
@@ -1352,6 +1603,7 @@ class QwenRealtimeController:
                 before_frame = self._get_latest_frame()
                 before_ws = await asyncio.to_thread(_window_snapshot)
                 out = await asyncio.to_thread(_activate_linux_window, args.get("window_id"))
+                self._clear_targets()
                 if out.startswith("error:"):
                     self._last_action_change = False
                     return out
@@ -1363,6 +1615,15 @@ class QwenRealtimeController:
                 await asyncio.sleep(seconds)
                 self._clear_zoom()
                 return f"waited {seconds:g}s"
+            ref_info = None
+            if args.get("ref") is not None:
+                ref_info = self._target_registry.get(str(args.get("ref")).strip())
+            resolved_args, ref_error = self._resolve_click_ref(raw, args)
+            if ref_error:
+                self._last_action_change = False
+                return ref_error
+            assert resolved_args is not None
+            args = resolved_args
             cmd = self._build_action_command(name, args)
             if cmd is None:
                 self._last_action_change = False
@@ -1377,8 +1638,13 @@ class QwenRealtimeController:
                 action_frame: ScreenFrame | None = zoom_base
             else:
                 action_frame = frame
+            roi_norm = None if zoom_base is not None else self._roi_norm_for_action(raw, args, ref_info)
             before_frame = action_frame if action_frame is not None else frame
             before_ws = await asyncio.to_thread(_window_snapshot)
+            stale = await self._observation_gate(raw, before_ws)
+            if stale:
+                self._last_action_change = None
+                return stale
             mapped = self._convert_cmd(cmd, action_frame, self._get_coord_space())
             url_key = ""
             if cmd.verb == "open_url":
@@ -1393,9 +1659,11 @@ class QwenRealtimeController:
             res = await self._execute_action(mapped, action_frame)
             if not res.ok:
                 self._last_action_change = False
+                self._clear_targets()
                 self._clear_zoom()
                 return f"error: {res.error or 'action failed'}"
             result = f"ok: {cmd.verb} {json.dumps(cmd.args, ensure_ascii=False)}"
+            self._clear_targets()
             self._clear_zoom()
             if cmd.verb == "open_url":
                 if url_key:
@@ -1420,11 +1688,13 @@ class QwenRealtimeController:
                 before_frame,
                 before_ws,
                 settle_s=0.05 if cmd.verb == "open_url" else 0.22,
+                roi_norm=roi_norm,
             )
             result += "; " + verify
             return result
         except Exception as exc:  # noqa: BLE001
             self._last_action_change = False
+            self._clear_targets()
             self._clear_zoom()
             return f"error: {exc}"
 
@@ -1474,7 +1744,7 @@ class QwenRealtimeController:
                     name + ":" + json.dumps(args, sort_keys=True, ensure_ascii=False) + "@" + view_key
                 )
                 self._tool_call_counts[signature] = self._tool_call_counts.get(signature, 0) + 1
-                if raw_name not in ("wait", "list_windows", "zoom") and self._tool_call_counts[signature] > 1:
+                if raw_name not in ("wait", "list_windows", "targets", "zoom") and self._tool_call_counts[signature] > 1:
                     print(f"[QWEN] repeated tool call blocked: {signature[:200]}", flush=True)
                     self._tool_locked = True
                     result = "error: 重复的工具调用已被阻止；立即等待用户的新指令。"
@@ -1494,7 +1764,7 @@ class QwenRealtimeController:
                     )
                     await self._set_label("Listening", None)
                     return
-                if raw_name in ("wait", "list_windows"):
+                if raw_name in ("wait", "list_windows", "targets"):
                     self._observation_streak += 1
                 else:
                     self._observation_streak = 0
@@ -1519,13 +1789,13 @@ class QwenRealtimeController:
                     result = await self._execute_tool(name, args)
                     print(f"[QWEN]   -> {str(result)[:240]}", flush=True)
                     if (
-                        raw_name not in ("wait", "list_windows", "zoom")
+                        raw_name not in ("wait", "list_windows", "targets", "zoom")
                         and not self._readonly_request
                         and not self._ambiguous_voice
                         and not str(result).startswith("error: 工具调用已锁定")
                     ):
                         self._mutating_actions += 1
-                    if raw_name not in ("wait", "list_windows"):
+                    if raw_name not in ("wait", "list_windows", "targets"):
                         # Any zoom or mutating action invalidates the rest of this batched plan.
                         batch_stale = True
                 if gen != self._turn_gen or self._user_speaking or self._response_cancelled:

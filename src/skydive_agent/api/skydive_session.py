@@ -574,6 +574,8 @@ class SkydiveAppSession:
         self.client_capabilities: set[str] = set()
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
+        self._fresh_frame_regions: dict[str, list[float] | None] = {}
+        self._partial_frame_seqs: set[int] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._local_watch_seq: int = 0
         self._local_watch_prev_gray: np.ndarray | None = None
@@ -720,12 +722,30 @@ class SkydiveAppSession:
         im.save(buf, format="JPEG", quality=60)
         return ScreenFrame(jpeg_bytes=buf.getvalue(), width=896, height=560, seq=seq)
 
-    async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
+    async def _capture_fresh_frame(
+        self,
+        seq: int,
+        *,
+        region_norm: list[float] | None = None,
+        timeout_s: float = 0.9,
+    ) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""
         if self.runtime.cfg.agent.dry_run:
             return None
+        if region_norm is not None:
+            try:
+                rn = [max(0.0, min(1000.0, float(v))) for v in region_norm]
+            except (TypeError, ValueError):
+                return None
+            if len(rn) != 4 or rn[2] <= 0 or rn[3] <= 0:
+                return None
+            region_norm = rn
+            if "region_frame" not in self.client_capabilities:
+                return None
         t_cf0 = time.perf_counter()
         if self._resolved_target() == "android":
+            if region_norm is not None:
+                return None
             max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
             quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 55)
             try:
@@ -760,9 +780,14 @@ class SkydiveAppSession:
         req_id = "fr_" + uuid.uuid4().hex[:16]
         fut: asyncio.Future[ScreenFrame | None] = loop.create_future()
         self._fresh_frame_futures[req_id] = fut
+        self._fresh_frame_regions[req_id] = region_norm
         try:
-            await self.emit("media.frame.request", request_id=req_id)
-            fresh = await asyncio.wait_for(fut, timeout=0.9)
+            req_data: dict[str, Any] = {"request_id": req_id}
+            if region_norm is not None:
+                req_data["region_norm"] = region_norm
+                req_data["max_edge"] = 1536
+            await self.emit("media.frame.request", **req_data)
+            fresh = await asyncio.wait_for(fut, timeout=timeout_s)
             await self.emit(
                 "frame.confirmed",
                 request_id=req_id,
@@ -786,6 +811,7 @@ class SkydiveAppSession:
             return None
         finally:
             self._fresh_frame_futures.pop(req_id, None)
+            self._fresh_frame_regions.pop(req_id, None)
 
     async def emit(self, kind: str, **data: Any) -> None:
         if kind == "live.transcript":
@@ -1213,6 +1239,10 @@ class SkydiveAppSession:
             if len(self._app_frames_by_seq) > 64:
                 for old_seq in sorted(self._app_frames_by_seq)[:-64]:
                     self._app_frames_by_seq.pop(old_seq, None)
+            if seq in self._partial_frame_seqs:
+                # Region/zoom frames belong only to their pending request; never
+                # replace the latest full-screen observation with a crop.
+                return
             if seq >= self.latest_app_seq:
                 self.latest_app_seq = seq
                 self.latest_app_frame = frame
@@ -1328,15 +1358,37 @@ class SkydiveAppSession:
 
         if etype == "media.frame.result":
             req_id = d.get("request_id")
+            seq_num = d.get("seq")
+            if isinstance(seq_num, int):
+                self._partial_frame_seqs.discard(seq_num)
             fut = self._fresh_frame_futures.get(req_id) if isinstance(req_id, str) else None
             if fut is not None and not fut.done():
-                seq_num = d.get("seq")
                 frame: ScreenFrame | None = None
                 if d.get("ok") is True and isinstance(seq_num, int):
-                    frame = self._app_frames_by_seq.pop(seq_num, None)
-                    if frame is None and self.latest_app_seq == seq_num:
-                        frame = self.latest_app_frame
+                    requested_region = self._fresh_frame_regions.get(req_id) if isinstance(req_id, str) else None
+                    region_ok = True
+                    if requested_region is not None:
+                        echoed = d.get("region_norm")
+                        try:
+                            echoed_norm = [float(v) for v in echoed] if isinstance(echoed, list) else []
+                        except (TypeError, ValueError):
+                            echoed_norm = []
+                        region_ok = len(echoed_norm) == 4 and all(
+                            abs(a - b) <= 0.5 for a, b in zip(requested_region, echoed_norm)
+                        )
+                    if region_ok:
+                        frame = self._app_frames_by_seq.pop(seq_num, None)
+                        if frame is None and self.latest_app_seq == seq_num:
+                            frame = self.latest_app_frame
                 fut.set_result(frame)
+            return
+
+        if etype == "media.frame.partial":
+            seq_num = d.get("seq")
+            if isinstance(seq_num, int):
+                self._partial_frame_seqs.add(seq_num)
+                while len(self._partial_frame_seqs) > 32:
+                    self._partial_frame_seqs.pop()
             return
 
         if etype == "client.state":

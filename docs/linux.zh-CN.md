@@ -34,7 +34,9 @@ cd MiniSkydive
 默认语音检测使用更稳的 `server_vad`（`turn_detection_threshold = 0.5`、`turn_detection_silence_ms = 1500`、`turn_detection_prefix_padding_ms = 500`），避免把一句话拆成两次响应；可改成 `semantic_vad` / `semantic_vad_ec`（用 `semantic_vad_eagerness` 调整）或通过环境变量 `SKYDIVE_QWEN_VAD_TYPE`、`SKYDIVE_QWEN_VAD_THRESHOLD`、`SKYDIVE_QWEN_VAD_SILENCE_MS`、`SKYDIVE_QWEN_VAD_PREFIX_MS` 覆盖。
 
 工具与 P0 鲁棒性（详见 `tests/test_qwen_p0.py`）：
-- **小字放大 `computer_zoom`**：模型可把当前截图的一块区域（0..1000 归一化矩形）放大成高清局部图再看；之后点击/拖拽/滚动坐标全部相对放大图，控制器自动换算回全屏真实坐标；每次任务最多 3 次，任何实际操作或新截图都会恢复全屏视角。`computer_zoom` 是只读工具，不改变屏幕。
+- **小字放大 `computer_zoom`**：模型可把当前截图的一块区域（0..1000 归一化矩形）放大成高清局部图再看；Linux 客户端会按区域原生高清抓屏（`grim -g` / X11 局部裁剪），不再从 1280 宽截图上放大糊图，失败才回退裁剪。之后点击/拖拽/滚动坐标全部相对放大图，控制器自动换算回全屏真实坐标；每次任务最多 3 次，任何实际操作或新截图都会恢复全屏视角。`computer_zoom` 是只读工具，不改变屏幕。
+- **结构化目标 `computer_targets` + `click(ref=...)`**：读取 Linux AT-SPI 无障碍元素树（需 `gsettings set org.gnome.desktop.interface toolkit-accessibility true`；可切换窗口并返回 role/name/屏幕坐标/归一化中心），也可在 Chrome 开启 `--remote-debugging-port=9222` 时读取当前页面 DOM 交互元素与中心坐标；元素 ref 在画面或焦点窗口变化后自动失效，过期点击会被拒绝并重新发包。终端等无无障碍树的窗口会回退截图坐标。
+- **观察帧绑定**：模型动作（点击/拖拽/滚动/输入等）执行前会校验上次观察帧是否过期、画面是否显著变化或焦点窗口是否切换；过期则拒绝执行并补发最新帧，避免拿旧画面点错位置。`computer_zoom`、只读窗口/目标查询与打开应用/URL 不受此限制。
 - **动作后验证 `observed_change`**：每个会改变界面的动作（含 `activate_window`、`open_url`）执行后会抓一张新帧并比较焦点窗口；工具结果附带 `observed_change: yes/no/unknown`、`changed_ratio` 和 `active_window_title`。返回 `no` 时会提示模型重新观察、不要原样重试。
 - **去重与旧计划作废**：重复调用签名包含“工具+参数+当前画面指纹+焦点窗口+缩放状态”，画面变了才允许相同点击；同一响应里一次操作（含 zoom）之后排队的旧动作会被取消并要求基于新截图重新规划；连续多次无进展的只读观察/等待会被锁定，直接总结。
 - **完成门禁**：如果用户要求的是操作类任务，但模型还没执行任何操作，或最后动作没有观察到变化，会在结束时插入一次系统检查提醒；仍无证据就标记为 `unverified`（UI 提示“未验证完成”），不静默宣称成功。
@@ -42,6 +44,7 @@ cd MiniSkydive
 - 只是“询问/查看”（如“列出我打开的所有窗口”）时，只允许调用一次 `computer_list_windows`（`computer_zoom` 只读可用），禁止点击、打字、按键或打开应用。
 - 语音转写过短或含糊（≤3 个字）时禁止调用工具，助手会先请用户重说。
 - 同一工具同一参数在当前画面下重复调用会被阻止并立即停止当前任务（`SKYDIVE_QWEN_MAX_STEPS` 默认 10）。
+- **抓帧与验证**：Linux 客户端缓存最近全分辨率帧并按请求裁剪 ROI、合并并发抓屏、快速回应 `media.frame.request`；屏幕变化检测循环默认 0.16s（`SKYDIVE_SCREEN_INTERVAL` 可调）。点击前先移动并短暂悬停，点击后优先比较目标附近局部区域，减少光标/时钟等全屏噪声误判。
 
 回归测试：`PYTHONPATH=src .venv/bin/python -m unittest tests.test_qwen_p0 -v`。
 

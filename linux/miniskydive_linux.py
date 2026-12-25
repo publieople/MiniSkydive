@@ -33,7 +33,8 @@ from PIL import Image
 
 from skydive_agent.actions.linux_executor import (
     LinuxExecutor,
-    capture_linux_screen,
+    capture_linux_image,
+    encode_linux_frame,
     get_linux_primary_bounds,
 )
 from skydive_agent.actions.parser import parse_action_line
@@ -1144,7 +1145,7 @@ class MiniSkydiveLinuxClient:
                                     "modes": ["drive", "dry-run"],
                                     "drive_consent": True,
                                     "live": bool(self.live_on),
-                                    "capabilities": ["fresh_frame", "virtual_cursor"],
+                                    "capabilities": ["fresh_frame", "region_frame", "virtual_cursor"],
                                     "displays": [
                                         {
                                             "id": 1,
@@ -1164,6 +1165,40 @@ class MiniSkydiveLinuxClient:
                         await ws.send(json.dumps({"type": "live.stop", "id": "linux_live_stop", "ts": 0.0, "data": {}}))
 
                     latest_sent_frame: dict[str, ScreenFrame | None] = {"frame": None}
+                    fullres_cache: dict[str, Any] = {"image": None, "at": 0.0}
+                    capture_lock = asyncio.Lock()
+                    try:
+                        screen_interval = float(os.environ.get("SKYDIVE_SCREEN_INTERVAL", "0.16"))
+                    except ValueError:
+                        screen_interval = 0.16
+                    screen_interval = max(0.08, min(1.0, screen_interval))
+
+                    async def capture_cached_image(
+                        region: tuple[int, int, int, int] | None,
+                        *,
+                        max_age: float,
+                    ) -> Image.Image:
+                        async with capture_lock:
+                            now = time.monotonic()
+                            cached = fullres_cache.get("image")
+                            if cached is not None and now - float(fullres_cache.get("at") or 0.0) <= max_age:
+                                if region is not None:
+                                    x, y, w, h = region
+                                    sx = max(1.0, float(cached.width) / float(self.screen_w or cached.width))
+                                    sy = max(1.0, float(cached.height) / float(self.screen_h or cached.height))
+                                    box = (
+                                        int(round(x * sx)),
+                                        int(round(y * sy)),
+                                        int(round((x + w) * sx)),
+                                        int(round((y + h) * sy)),
+                                    )
+                                    return cached.crop(box).copy()
+                                return cached
+                            im = await asyncio.to_thread(capture_linux_image, region=region)
+                            if region is None:
+                                fullres_cache["image"] = im
+                                fullres_cache["at"] = time.monotonic()
+                            return im
 
                     async def sender_loop() -> None:
                         assert self.out_queue is not None
@@ -1189,18 +1224,21 @@ class MiniSkydiveLinuxClient:
                                     except TimeoutError:
                                         pass
                                 continue
-                            await asyncio.sleep(0.26)
+                            await asyncio.sleep(screen_interval)
+                            seq += 1
+                            my_seq = seq
                             try:
+                                full_im = await capture_cached_image(None, max_age=-1.0)
                                 frame = await asyncio.to_thread(
-                                    capture_linux_screen,
+                                    encode_linux_frame,
+                                    full_im,
                                     max_edge=self.max_edge,
                                     jpeg_quality=self.jpeg_quality,
-                                    seq=seq + 1,
+                                    seq=my_seq,
                                 )
                             except Exception:
                                 continue
-                            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
-                                gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16)
+                            gray = np.asarray(full_im.convert("L").resize((64, 36)), dtype=np.int16)
                             now = time.monotonic()
                             if not self.live_on:
                                 ratio = 0.0
@@ -1210,15 +1248,14 @@ class MiniSkydiveLinuxClient:
                                     continue
                             prev_gray = gray
                             last_emit = now
-                            seq += 1
                             latest_sent_frame["frame"] = frame
-                            await ws.send(MEDIA_HEADER.pack(1, now - t0, seq) + frame.jpeg_bytes)
+                            await ws.send(MEDIA_HEADER.pack(1, now - t0, my_seq) + frame.jpeg_bytes)
                             await ws.send(
                                 json.dumps(
                                     {
                                         "type": "media.frame.meta",
                                         "data": {
-                                            "seq": seq,
+                                            "seq": my_seq,
                                             "display": 1,
                                             "width": frame.width,
                                             "height": frame.height,
@@ -1354,17 +1391,61 @@ class MiniSkydiveLinuxClient:
                                 req_id = d.get("request_id", "")
                                 try:
                                     seq += 1
-                                    fresh = await asyncio.to_thread(
-                                        capture_linux_screen,
-                                        max_edge=self.max_edge,
-                                        jpeg_quality=self.jpeg_quality,
-                                        seq=seq,
+                                    req_seq = seq
+                                    region_arg = None
+                                    echo_region = None
+                                    raw_region = d.get("region_norm")
+                                    if isinstance(raw_region, list) and len(raw_region) == 4:
+                                        try:
+                                            rn = [max(0.0, min(1000.0, float(v))) for v in raw_region]
+                                        except (TypeError, ValueError):
+                                            rn = []
+                                        if len(rn) == 4 and rn[2] > 0 and rn[3] > 0:
+                                            rx = int(round(rn[0] / 1000.0 * self.screen_w))
+                                            ry = int(round(rn[1] / 1000.0 * self.screen_h))
+                                            rw = int(round(rn[2] / 1000.0 * self.screen_w))
+                                            rh = int(round(rn[3] / 1000.0 * self.screen_h))
+                                            rx = max(0, min(max(0, self.screen_w - 1), rx))
+                                            ry = max(0, min(max(0, self.screen_h - 1), ry))
+                                            rw = max(1, min(self.screen_w - rx, rw))
+                                            rh = max(1, min(self.screen_h - ry, rh))
+                                            region_arg = (rx, ry, rw, rh)
+                                            echo_region = rn
+                                    req_max_edge = d.get("max_edge")
+                                    try:
+                                        req_max_edge_i = int(req_max_edge) if req_max_edge is not None else self.max_edge
+                                    except (TypeError, ValueError):
+                                        req_max_edge_i = self.max_edge
+                                    req_max_edge_i = max(640, min(1920, req_max_edge_i))
+                                    if region_arg is not None:
+                                        await ws.send(
+                                            json.dumps(
+                                                {
+                                                    "type": "media.frame.partial",
+                                                    "data": {"seq": req_seq, "region_norm": echo_region},
+                                                }
+                                            )
+                                        )
+                                    fresh_im = await capture_cached_image(
+                                        region_arg,
+                                        max_age=0.12 if region_arg is not None else 0.08,
                                     )
-                                    latest_sent_frame["frame"] = fresh
-                                    await ws.send(MEDIA_HEADER.pack(1, time.monotonic() - t0, seq) + fresh.jpeg_bytes)
+                                    fresh = await asyncio.to_thread(
+                                        encode_linux_frame,
+                                        fresh_im,
+                                        max_edge=req_max_edge_i,
+                                        jpeg_quality=self.jpeg_quality,
+                                        seq=req_seq,
+                                    )
+                                    if region_arg is None:
+                                        latest_sent_frame["frame"] = fresh
+                                    await ws.send(MEDIA_HEADER.pack(1, time.monotonic() - t0, req_seq) + fresh.jpeg_bytes)
+                                    result_data = {"request_id": req_id, "ok": True, "seq": req_seq}
+                                    if echo_region is not None:
+                                        result_data["region_norm"] = echo_region
                                     await ws.send(
                                         json.dumps(
-                                            {"type": "media.frame.result", "data": {"request_id": req_id, "ok": True, "seq": seq}}
+                                            {"type": "media.frame.result", "data": result_data}
                                         )
                                     )
                                 except Exception:
